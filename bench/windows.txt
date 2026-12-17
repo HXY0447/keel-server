@@ -1,0 +1,103 @@
+# ASGI Benchmark results (Windows)
+# Basic configuration:
+# run examples.hello_asgi:app, --no-access-log, --parser httptools
+# OS: Windows11 26H2, CPU: AMD R9 7945HX, DRAM: 64GiB DDR5
+#
+
+######################################################################
+#    TCP Benchamrk
+######################################################################
+# 8 Workers (--workers 8)
+(keel-server) hxy@R9000P:~/keel-server$ wrk -t4 -c1000 -d30s http://localhost:8000/
+Running 30s test @ http://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    13.87ms    4.85ms  43.53ms   88.41%
+    Req/Sec    72.80k     4.11k   80.03k    74.67%
+  2173074 requests in 30.07s, 399.97MB read
+Requests/sec:  72269.35
+Transfer/sec:     13.30MB
+
+# 4 Workers (--workers 4)
+(keel-server) hxy@R9000P:~/keel-server$ wrk -t4 -c1000 -d30s http://localhost:8000/
+Running 30s test @ http://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    22.24ms    5.25ms  70.43ms   65.11%
+    Req/Sec    11.29k   390.14    12.26k    80.00%
+  1347922 requests in 30.08s, 248.10MB read
+Requests/sec:  44805.42
+Transfer/sec:      8.25MB
+
+# 2 Workers (--workers 2)
+(keel-server) hxy@R9000P:~/keel-server$ wrk -t4 -c1000 -d30s http://localhost:8000/
+Running 30s test @ http://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    47.15ms    6.60ms  98.45ms   68.79%
+    Req/Sec     5.32k   449.77     6.59k    69.75%
+  635959 requests in 30.06s, 117.05MB read
+Requests/sec:  21153.17
+Transfer/sec:      3.89MB
+
+# 1 Worker (--workers 1)
+(keel-server) hxy@R9000P:~/keel-server$ wrk -t4 -c1000 -d30s http://localhost:8000/
+Running 30s test @ http://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    94.08ms    7.69ms 173.31ms   72.00%
+    Req/Sec     2.67k   288.39     3.75k    80.25%
+  318522 requests in 30.08s, 58.63MB read
+  Socket errors: connect 0, read 0, write 11, timeout 0
+Requests/sec:  10589.65
+Transfer/sec:      1.95MB
+
+######################################################################
+#    TLS Benchamrk
+######################################################################
+Key: /tests/certs/server.key, Cert: /tests/certs/server.crt
+# 8 Workers (--workers 8)
+(keel-server) hxy@R9000P:~/keel-server$ wrk -t4 -c1000 -d60s https://localhost:8000/
+Running 1m test @ https://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    18.14ms    9.64ms 203.16ms   67.61%
+    Req/Sec    14.12k     0.92k   16.03k    83.21%
+  3371568 requests in 1.00m, 620.57MB read
+Requests/sec:  56127.03
+Transfer/sec:     10.33MB
+
+# 4 Workers (--workers 4)
+(keel-server) hxy@R9000P:~/keel-server$ wrk -t4 -c1000 -d60s https://localhost:8000/
+Running 1m test @ https://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    30.58ms    8.65ms 308.22ms   74.07%
+    Req/Sec     8.25k   509.14     9.30k    81.44%
+  1965316 requests in 1.00m, 361.73MB read
+Requests/sec:  32716.05
+Transfer/sec:      6.02MB
+
+# 2 Workers (--workers 2)
+(keel-server) hxy@R9000P:~/keel-server$ wrk -t4 -c1000 -d60s https://localhost:8000/
+Running 1m test @ https://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    60.02ms   15.14ms 485.92ms   98.99%
+    Req/Sec     4.23k   336.02     5.06k    75.17%
+  1003268 requests in 1.00m, 184.66MB read
+  Socket errors: connect 19, read 0, write 0, timeout 0
+Requests/sec:  16696.82
+Transfer/sec:      3.07MB
+
+# 1 Worker (--workers 1)
+(keel-server) hxy@R9000P:~/keel-server$ wrk -t4 -c1000 -d60s https://localhost:8000/
+Running 1m test @ https://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency   124.82ms   34.80ms 890.19ms   97.33%
+    Req/Sec     2.05k   351.15     2.53k    65.43%
+  482669 requests in 1.00m, 88.84MB read
+  Socket errors: connect 179, read 0, write 0, timeout 0
+Requests/sec:   8031.25
+Transfer/sec:      1.48MB

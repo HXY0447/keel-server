@@ -1,0 +1,22 @@
+# Two applications, one process: an ASGI service under /api and a WSGI app
+# everywhere else. This is the configuration the project is built around.
+#
+#   python -m keel run --config examples/mixed.toml
+#
+# Note there is no positional app: with [[apps]] the config file owns the routing.
+
+port = 8000
+workers = 2
+threads = 4
+
+[[apps]]
+name = "api"
+module = "examples.hello_asgi:app"
+interface = "asgi"
+mount = "/api"
+
+[[apps]]
+name = "web"
+module = "examples.hello_wsgi:app"
+interface = "wsgi"
+mount = "/"

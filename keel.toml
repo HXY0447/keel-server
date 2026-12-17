@@ -1,0 +1,35 @@
+host = "localhost"
+port = 8763
+# uds = "/tmp/keel_unix_socket.sock"   # If you need a Unix Domain Socket
+
+backlog = 4096
+reuse_port = false
+
+log_level = "info"
+workers = 4
+threads = 8
+preload = false
+server_header = "keel-server"    # Specify your own server header
+
+
+access_log = true
+access_log_sample_rate = 0.5        # 0.5 means recording only half of the access information
+access_log_file = "./access.log"
+access_log_max_bytes = 1073741824   # 1GiB
+
+metrics = true                      # Enable metrics   (Enabled by default)
+metrics_bind = "localhost:9101"     # Listening on localhost:9100 by default
+enable_debug_endpoints = true       # Enable endpoints (Disabled by default)
+
+
+# [[apps]]
+# name = "api"
+# module = "examples.fastapi_app:app"
+# interface = "asgi"
+# mount = "/api"
+
+# [[apps]]
+# name = "legacy"
+# module = "examples.flask_app:app"
+# interface = "wsgi"
+# mount = "/legacy"

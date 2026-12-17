@@ -1,0 +1,37 @@
+# HTTPS in front of both examples at once.
+#
+#   python -m keel run --config examples/https.toml
+#   curl --cacert tests/certs/ca.crt https://localhost:8443/legacy/json
+#
+# The certificates under tests/certs are throwaway fixtures; point these two
+# keys at real files for anything else.
+#
+# Changing tls_certfile/tls_keyfile is HOT-W: `kill -HUP` (or the config
+# watcher) reloads the chain into the live context and the *next* handshake
+# presents it, without touching established connections.
+
+host = "127.0.0.1"
+port = 8443
+workers = 2
+log_level = "info"
+
+tls_certfile = "tests/certs/server.crt"
+tls_keyfile = "tests/certs/server.key"
+tls_min_version = "TLSv1.2"
+tls_alpn = ["http/1.1"]
+
+# Mutual TLS: uncomment to require a client certificate (tests/certs/client.*).
+# tls_client_ca = "tests/certs/ca.crt"
+# tls_client_auth = "required"
+
+[[apps]]
+name = "api"
+module = "examples.fastapi_app:app"
+interface = "asgi"
+mount = "/api"
+
+[[apps]]
+name = "legacy"
+module = "examples.flask_app:app"
+interface = "wsgi"
+mount = "/legacy"

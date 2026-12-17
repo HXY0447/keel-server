@@ -1,0 +1,110 @@
+# ASGI Benchmark results (Linux)
+# Basic configuration:
+# run examples.hello_asgi:app, --no-access-log, --parser httptools, --loop uvloop, 
+# OS: Ubuntu-26.04, CPU: AMD R9 7945HX, DRAM: 64GiB DDR5
+#
+# The result is sufficient but not high-performance enough.
+# Uvicorn reaches approximately 130k~140kQPS with 8 workers
+# under the same configuration and hardware.
+#
+# This test was run on localhost, and the wrk threads may affect the server-side threads.
+# I will use two hosts for testing later.
+
+
+######################################################################
+#    TCP Benchamrk
+######################################################################
+# 8 Workers (--workers 8)
+hxy@R9000P:~$ wrk -t4 -c1000 -d30s http://localhost:8000/
+Running 30s test @ http://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    10.73ms    3.53ms 168.75ms   84.30%
+    Req/Sec    23.23k     0.89k   25.24k    76.50%
+  2774402 requests in 30.08s, 510.65MB read
+Requests/sec:  92223.39
+Transfer/sec:     16.97MB
+
+# 4 Workers (--workers 4)
+hxy@R9000P:~$ wrk -t4 -c1000 -d30s http://localhost:8000/
+Running 30s test @ http://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    15.12ms   10.76ms 487.37ms   99.68%
+    Req/Sec    17.05k     1.04k   20.18k    76.00%
+  2036578 requests in 30.08s, 374.85MB read
+Requests/sec:  67699.76
+Transfer/sec:     12.46MB
+
+# 2 Workers (--workers 2)
+hxy@R9000P:~$ wrk -t4 -c1000 -d30s http://localhost:8000/
+Running 30s test @ http://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    37.35ms   93.29ms   1.98s    98.75%
+    Req/Sec     8.72k   746.72    11.06k    75.50%
+  1041668 requests in 30.07s, 191.73MB read
+Requests/sec:  34646.11
+Transfer/sec:      6.38MB
+
+# 1 Worker (--workers 1)
+hxy@R9000P:~$ wrk -t4 -c1000 -d30s http://localhost:8000/
+Running 30s test @ http://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    53.43ms   58.23ms   1.99s    99.49%
+    Req/Sec     4.78k   660.01     8.23k    73.92%
+  570549 requests in 30.09s, 105.01MB read
+  Socket errors: connect 0, read 0, write 0, timeout 309
+Requests/sec:  18961.23
+Transfer/sec:      3.49MB
+
+
+######################################################################
+#    TLS Benchamrk
+######################################################################
+Key: /tests/certs/server.key, Cert: /tests/certs/server.crt
+# 8 Workers (--workers 8)
+hxy@R9000P:~$ wrk -t4 -c1000 -d60s https://localhost:8000/
+(keel-server) hxy@R9000P:~$ wrk -t4 -c1000 -d60s https://localhost:8000/
+Running 1m test @ https://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    12.04ms    4.04ms 118.76ms   72.39%
+    Req/Sec    20.26k     1.50k   27.72k    73.33%
+  4830675 requests in 1.00m, 0.87GB read
+Requests/sec:  80424.72
+Transfer/sec:     14.80MB
+
+# 4 Workers (--workers 4)
+(keel-server) hxy@R9000P:~$ wrk -t4 -c1000 -d60s https://localhost:8000/
+Running 1m test @ https://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    21.30ms    5.48ms 105.75ms   72.41%
+    Req/Sec    11.74k     0.91k   14.12k    75.62%
+  2804224 requests in 1.00m, 516.14MB read
+Requests/sec:  46682.51
+Transfer/sec:      8.59MB
+
+# 2 Workers (--workers 2)
+(keel-server) hxy@R9000P:~$ wrk -t4 -c1000 -d60s https://localhost:8000/
+Running 1m test @ https://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    35.87ms    6.98ms 134.82ms   76.63%
+    Req/Sec     6.94k   779.53     8.63k    79.09%
+  1656687 requests in 1.00m, 304.93MB read
+Requests/sec:  27567.41
+Transfer/sec:      5.07MB
+
+# 1 Workers (--workers 1)
+(keel-server) hxy@R9000P:~$ wrk -t4 -c1000 -d60s https://localhost:8000/
+Running 1m test @ https://localhost:8000/
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    61.71ms    8.18ms 242.13ms   84.76%
+    Req/Sec     3.95k   589.91     5.38k    67.21%
+  940568 requests in 1.00m, 173.12MB read
+Requests/sec:  15649.98
+Transfer/sec:      2.88MB

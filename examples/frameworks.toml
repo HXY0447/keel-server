@@ -1,0 +1,28 @@
+# Two frameworks, two protocols, one worker set - the feature the project exists for.
+# Flask is WSGI on /legacy, FastAPI is ASGI on /api.
+#
+#   python -m keel run --config examples/frameworks.toml
+#
+# | request                | reaches | proves                                        |
+# |------------------------|---------|-----------------------------------------------|
+# | GET /api/items/7       | FastAPI | ASGI root_path=/api, path=/items/7            |
+# | GET /legacy/json?x=1   | Flask   | WSGI SCRIPT_NAME=/legacy, PATH_INFO=/json     |
+# | GET /                  | nobody  | the router answers 404 itself                 |
+#
+# There is no positional app: with [[apps]] the config file owns the routing
+
+port = 8763
+workers = 2
+log_level = "info"
+
+[[apps]]
+name = "api"
+module = "examples.fastapi_app:app"
+interface = "asgi"
+mount = "/api"
+
+[[apps]]
+name = "legacy"
+module = "examples.flask_app:app"
+interface = "wsgi"
+mount = "/legacy"

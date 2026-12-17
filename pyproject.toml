@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "keel-server"
+#: Single source of truth: keel/_version.py. Read statically by setuptools.
+dynamic = ["version"]
+description = "A pure-Python HTTP server for WSGI and ASGI with native supervision and observability"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Keel contributors" }]
+keywords = ["asgi", "wsgi", "http-server", "asyncio"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+]
+dependencies = ["h11>=0.14"]
+
+[project.optional-dependencies]
+#: C parser and event loop accelerators. Keel runs without them; `parser = auto`
+#: picks httptools when it is importable and `loop = auto` picks uvloop.
+#: uvloop is a libuv binding: it has no Windows build, so the marker keeps
+#: "pip install keel-server[fast]" working there instead of failing on a
+#: dependency that can never satisfy the requirement.
+fast = ["httptools>=0.6", "uvloop>=0.19; sys_platform != 'win32'"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "httptools>=0.6", "uvloop>=0.19; sys_platform != 'win32'"]
+
+[project.scripts]
+keel = "keel.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["keel*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "keel._version.VERSION" }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
