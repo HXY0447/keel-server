@@ -1,35 +1,136 @@
-host = "localhost"
-port = 8763
-# uds = "/tmp/keel_unix_socket.sock"   # If you need a Unix Domain Socket
+# Keel | Local development configuration
+#
+# Generate a fresh copy with "keel init". Load it explicitly with:
+#   keel run myapp:app --config keel.toml
+#   keel run examples.hello_asgi:app --config keel.toml   (from the source tree)
+#
+# Precedence, lowest first: built-in defaults, this file, KEEL_* environment
+# variables, CLI flags. Relative paths start at the server's working directory.
+# Times are in seconds and sizes in bytes. Comments flag non-default settings.
 
-backlog = 4096
-reuse_port = false
+# --- Listener ---------------------------------------------------------------
+# TCP is the default. To use an alternative, uncomment ONE of uds or fd.
+host = "localhost"                # Default "127.0.0.1". Use "0.0.0.0" for all IPv4 interfaces.
+port = 8763                       # Default 8000
+# uds = "/tmp/keel.sock"          # Unix domain socket
+# fd = 3                          # Inherit an already listening socket
+backlog = 4096                    # Pending connections waiting for accept (default 2048)
+reuse_port = false                # Request SO_REUSEPORT where supported
 
-log_level = "info"
-workers = 4
-threads = 8
-preload = false
-server_header = "keel-server"    # Specify your own server header
+# --- Workers and application ------------------------------------------------
+workers = 4                       # Default 1. For --single-process, also pass --workers 1.
+threads = 8                       # WSGI threads per worker
+wsgi_queue_limit = 128            # Waiting requests beyond the thread pool, then 503
+preload = false                   # Import before fork on POSIX. Leave off for code reloads.
+interface = "auto"                # auto | asgi | wsgi
+root_path = ""                    # External URL prefix for a single app behind a proxy
+lifespan = true                   # Run ASGI startup and shutdown hooks
+lifespan_timeout = 5.0            # Time budget for each lifespan phase
 
+# --- HTTP and event loop ----------------------------------------------------
+loop = "auto"                     # auto | asyncio | uvloop. Auto prefers uvloop when available.
+parser = "auto"                   # auto | h11 | httptools. Auto prefers httptools when installed.
+http1 = true                      # Required. HTTP/1.1 is the only supported HTTP version.
+server_header = "keel-server"     # Default "keel/<version>". Set to "" to omit Keel's header.
 
-access_log = true
-access_log_sample_rate = 0.5        # 0.5 means recording only half of the access information
-access_log_file = "./access.log"
-access_log_max_bytes = 1073741824   # 1GiB
+# Set any of these five timeouts to 0 to disable that timeout.
+header_timeout = 5.0              # Read the request line and headers
+body_timeout = 30.0               # Maximum gap between upload chunks
+request_timeout = 30.0            # Total application execution time per request
+idle_timeout = 5.0                # Wait for another request on a keep-alive connection
+send_timeout = 30.0               # Wait for a blocked write buffer to drain
 
-metrics = true                      # Enable metrics   (Enabled by default)
-metrics_bind = "localhost:9101"     # Listening on localhost:9100 by default
-enable_debug_endpoints = true       # Enable endpoints (Disabled by default)
+# --- Capacity and request limits -------------------------------------------
+max_connections = 1000            # Open connections per worker, 0 for unlimited
+max_inflight = 1000               # Concurrent requests per worker, 0 for unlimited
+max_request_line = 8192
+max_header_size = 16384           # Combined request headers
+max_header_count = 100
+# max_body_size = 10485760        # Example 10 MiB. Omit for unlimited, 0 allows only empty bodies.
+max_drain_bytes = 1048576         # Discard up to 1 MiB of unread body before giving up keep-alive
 
+# --- WebSocket --------------------------------------------------------------
+websocket = true                  # Allow HTTP Upgrade requests for WebSocket
+ws_max_message_size = 1048576     # 1 MiB after reassembling fragments
+ws_ping_interval = 20.0           # Server ping interval, 0 disables pings
+ws_ping_timeout = 20.0            # Wait for a pong
+ws_close_timeout = 5.0            # Wait for the peer's close frame
 
+# --- Logs and monitoring ----------------------------------------------------
+log_level = "info"                # debug | info | warning | error | critical
+access_log = true                 # One JSON record per logged request
+access_log_sample_rate = 0.5      # Default 1.0. Sample half of successes, keep all 4xx/5xx.
+access_log_file = "./access.log"  # Default "" writes to stderr. The parent directory must exist.
+access_log_max_bytes = 1073741824 # Rotate at 1 GiB. Default 0 disables rotation.
+access_log_backups = 3            # Keep access.log.1 through access.log.3
+trust_request_id = true           # Accept X-Request-ID. Set false to always generate a new ID.
+
+# Keep the internal listener private. It serves /metrics, /healthz and /readyz.
+metrics_enabled = true
+metrics_bind = "localhost:9101"   # Default "127.0.0.1:9100". Use "off" to disable.
+enable_debug_endpoints = true     # Local development only. Adds /debug/state (default false).
+
+# --- Supervision and shutdown ----------------------------------------------
+# The master supervises even one worker unless started with --single-process.
+heartbeat_interval = 2.0          # How often each worker reports to the master
+heartbeat_timeout = 0.0           # 0 selects max(3 * heartbeat_interval, 10)
+probe_grace = 1.0                 # Wait for a silent worker to answer a probe
+boot_timeout = 30.0               # Wait for a new worker to become ready
+master_tick = 0.2                 # Supervisor polling interval
+restart_base = 0.5                # Initial delay after a crash
+restart_cap = 30.0                # Upper bound for exponential backoff
+flap_window = 60.0                # Window for detecting repeated crashes
+flap_threshold = 5                # Restart threshold within that window
+min_healthy_ratio = 0.5           # Minimum healthy fraction during rolling replacement
+drain_grace = 10.0                # Time for a replaced worker to finish its requests
+graceful_timeout = 30.0           # Shutdown budget for the whole server
+drain_idle_grace = 0.25           # Briefly keep idle connections during drain for pending requests
+
+# --- Automatic reload -------------------------------------------------------
+# Requires a master and --config. Listener address changes need a full restart.
+reload_interval = 1.0             # Poll for file changes, 0 disables watching
+reload_dirs = []                  # Extra code directories, e.g. ["./src", "./plugins"]
+reload_debounce = 0.3             # Group rapid edits into one reload
+reload_mode = "strict"            # Reject immutable changes. "restart" currently acts as strict.
+reload_throttle_window = 10.0     # Count reloads over this interval
+reload_throttle_max = 3           # Maximum reloads per window before cooldown
+reload_cooldown = 30.0            # Pause reloads after hitting the limit
+
+# --- TLS --------------------------------------------------------------------
+# Set both PEM paths to enable HTTPS on the main listener. For a local example
+# in the source tree, see examples/https.toml. Use your own certificates in production.
+tls_certfile = ""                 # Example "certs/server.crt"
+tls_keyfile = ""                  # Example "certs/server.key"
+tls_min_version = "TLSv1.2"       # TLSv1.2 | TLSv1.3
+tls_ciphers = ""                  # OpenSSL cipher list for TLS 1.2, "" keeps the defaults
+tls_alpn = ["http/1.1"]           # Only HTTP/1.1 is supported
+tls_handshake_timeout = 10.0      # Must be greater than 0
+tls_client_ca = ""                # CA bundle for verifying client certificates
+tls_client_auth = "none"          # none | optional | required. The latter two need tls_client_ca.
+
+# --- Optional tables --------------------------------------------------------
+# Keep all top-level settings ABOVE these tables. Each [[...]] starts a new
+# entry and owns the keys below it until the next table.
+
+# Extra certificate for a specific hostname. Enable the main TLS pair first.
+# [[tls_sni]]
+# host = "api.example.com"
+# certfile = "certs/api.crt"
+# keyfile = "certs/api.key"
+
+# To serve multiple apps, uncomment both blocks and run "keel run --config keel.toml".
+# Replace the example modules outside the source tree. Exact hosts take priority,
+# then the longest matching mount. Keel strips the mount before dispatch.
 # [[apps]]
 # name = "api"
-# module = "examples.fastapi_app:app"
+# module = "examples.hello_asgi:app"
 # interface = "asgi"
 # mount = "/api"
+# hosts = []                      # All hosts, or restrict to ["api.example.com"]
+# optional = false                # Set true to allow startup if this app fails to load
 
 # [[apps]]
 # name = "legacy"
-# module = "examples.flask_app:app"
+# module = "examples.hello_wsgi:app"
 # interface = "wsgi"
 # mount = "/legacy"

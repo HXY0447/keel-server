@@ -42,37 +42,11 @@ CLI flags, environment variables and a TOML file all feed the same immutable sna
 ```
 defaults < TOML file < KEEL_* environment < CLI flags
 ```
+Refer to `keel.toml` for examples and explanations.
 
-```toml
-host = "0.0.0.0"
-port = 8000
-workers = 4
-threads = 8                 # WSGI thread pool, per worker
-graceful_timeout = 30.0
-max_connections = 1000      # 503 past this, instead of an OOM
-max_inflight = 1000         # 503 past this, instead of queueing
-body_timeout = 30.0         # largest gap between body chunks
-send_timeout = 30.0         # a peer that stops reading is disconnected
-metrics_bind = "127.0.0.1:9100"
-access_log_file = "/var/log/keel/access.log"
+Refer to `keel/config/snapshot.py` to see how keel parses the configuration.
 
-[[apps]]
-name = "api"
-module = "myapp.asgi:app"
-interface = "asgi"
-mount = "/api"
-
-[[apps]]
-name = "web"
-module = "myapp.wsgi:application"
-interface = "wsgi"
-mount = "/"
-
-# TLS keys are flat like every other key:
-# tls_certfile = "/etc/ssl/server.crt"
-# tls_keyfile  = "/etc/ssl/server.key"
-```
-For all configuration parameters, see file `keel.toml` or `keel/config/snapshot.py`.
+Use `keel init <filename>` to generate an example configuration file, in case you accidentally delete `keel.toml`.
 
 ## Features you might care about
 

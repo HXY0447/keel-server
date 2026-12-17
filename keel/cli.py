@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+from importlib.resources import files
+from pathlib import Path
 from typing import Sequence
 
 from keel import __version__
@@ -19,6 +21,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"keel {__version__}")
     sub = parser.add_subparsers(dest="command")
+
+    init_p = sub.add_parser("init", help="write an annotated example configuration")
+    init_p.add_argument(
+        "path", nargs="?", type=Path, default=Path("keel.toml"),
+        help="output file (default: keel.toml in the current directory)",
+    )
+    init_p.add_argument(
+        "--force", action="store_true", help="overwrite an existing configuration file"
+    )
 
     run_p = sub.add_parser("run", help="start the server")
     run_p.add_argument(
@@ -195,9 +206,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _init_config(path: Path, *, force: bool) -> int:
+    try:
+        template = files("keel.config").joinpath("example.toml").read_bytes()
+        with path.open("wb" if force else "xb") as output:
+            output.write(template)
+    except FileExistsError:
+        print(f"keel: error: {path} already exists (use --force to overwrite)", file=sys.stderr)
+        return int(ExitCode.CONFIG)
+    except OSError as exc:
+        print(f"keel: error: cannot create {path}: {exc}", file=sys.stderr)
+        return int(ExitCode.CONFIG)
+    print(f"Wrote {path}")
+    return int(ExitCode.OK)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "init":
+        return _init_config(args.path, force=args.force)
 
     if args.command != "run":
         parser.print_help()
