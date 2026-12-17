@@ -1,4 +1,6 @@
-# Keel
+<div align="center">
+  <img src="./logo.png" alt="Keel logo" width="300">
+</div>
 
 A pure-Python HTTP/1.1 and WebSocket server that runs **WSGI and ASGI applications side by side in one worker**
 with built-in master/worker supervision, and supports both Linux and Windows platforms (Master-Worker architecture works on Windows too!).
