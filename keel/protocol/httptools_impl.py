@@ -168,6 +168,9 @@ class HttptoolsParser(HTTPParser):
     def on_url(self, url: bytes) -> None:
         # llhttp may hand the target over in pieces (it is not null-terminated
         # until headers complete), so accumulate.
+        message = self._message
+        if len(message.url) + len(url) > self._max_request_line:
+            self._raise(ParseError("uri_too_long", "request target exceeds limit", 414))
         self._message.url += url
 
     def on_header(self, name: bytes, value: bytes) -> None:
