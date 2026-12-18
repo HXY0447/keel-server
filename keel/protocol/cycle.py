@@ -1,6 +1,6 @@
 """Per-request ASGI surface: scope construction, ``receive`` and ``send``.
 
-State machine (mirrors the design doc, section 7):
+State machine:
 
     receive: BODY -> DONE -> (hang until disconnect)
     send:    PRE_START -> STREAMING -> DONE -> error on further sends
@@ -13,7 +13,7 @@ import asyncio
 from urllib.parse import unquote_to_bytes
 
 from keel._typing import HeaderList, Message, Scope
-from keel.errors import AppProtocolError, ClientDisconnected, RequestBodyTimeout
+from keel.errors import AppProtocolError, ClientDisconnected, RequestBodyError, RequestBodyTimeout
 from keel.log import get_logger
 from keel.protocol.events import (
     NEED_DATA,
@@ -136,6 +136,10 @@ class RequestCycle:
             self.adapter = server.adapter
         self.scope = self._build_scope()
 
+    @property
+    def max_drain_bytes(self) -> int:
+        return self._protocol.config.max_drain_bytes
+
     # ---- scope ---------------------------------------------------------
     def _build_scope(self) -> Scope:
         return build_scope(
@@ -173,10 +177,9 @@ class RequestCycle:
                 protocol.mark_disconnected()
                 return {"type": "http.disconnect"}
             if isinstance(event, ParseError):
-                raise ClientDisconnected(event.message)
+                raise RequestBodyError(event.message, event.status)
             if event is PAUSED:
-                self._body_done = True
-                return {"type": "http.request", "body": b"", "more_body": False}
+                raise RequestBodyError("parser paused before the request body ended")
             raise AppProtocolError(f"unexpected parser event during body: {event!r}")
 
     async def _next_body_event(self):
@@ -276,7 +279,10 @@ class RequestCycle:
         if self._response_complete:
             return
         if self.timed_out:
-            if not self.writer.headers_sent:
+            if self.writer.headers_sent:
+                # Never finish an incomplete stream or reuse its connection.
+                self.writer.abort()
+            else:
                 try:
                     self.writer.write_head(500, [(b"content-type", b"text/plain; charset=utf-8")])
                     await self.writer.write_body(b"Request Timeout", more=False)

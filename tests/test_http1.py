@@ -256,6 +256,81 @@ class HTTP1Tests(unittest.IsolatedAsyncioTestCase):
         await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", timeout=2.0)
         self.assertIn("500 Internal Server Error", transport.text)
 
+    async def test_app_timeout_is_an_application_error(self):
+        async def app(scope, receive, send):
+            raise TimeoutError("upstream timeout")
+
+        for timeout in (0, 30):
+            proto, transport = await open_connection(app, request_timeout=timeout)
+            with self.assertLogs("keel.protocol.http1", "ERROR") as logs:
+                await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            self.assertIn("upstream timeout", logs.output[0])
+            self.assertIn("500 Internal Server Error", transport.text)
+            self.assertNotIn("Request Timeout", transport.text)
+
+    async def test_partial_response_deadline_never_reuses_the_connection(self):
+        for headers in ([], [(b"content-length", b"10")]):
+            async def app(scope, receive, send):
+                await send({"type": "http.response.start", "status": 200, "headers": headers})
+                await send({"type": "http.response.body", "body": b"first", "more_body": True})
+                await asyncio.Event().wait()
+
+            proto, transport = await open_connection(app, request_timeout=0.05)
+            await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n" * 2)
+            self.assertTrue(transport.aborted)
+            self.assertEqual(transport.text.count("HTTP/1.1"), 1)
+            self.assertIn("first", transport.text)
+
+    async def test_absolute_form_sets_path_query_and_authority(self):
+        async def app(scope, receive, send):
+            seen.append((scope["path"], scope["query_string"], dict(scope["headers"])[b"host"]))
+            await ok_app(scope, receive, send)
+
+        seen = []
+        proto, transport = await open_connection(app)
+        await pump(proto, b"GET http://example.test/api?q=x HTTP/1.1\r\nHost: other\r\n\r\n")
+        self.assertEqual(seen, [("/api", b"q=x", b"example.test")])
+
+    async def test_body_errors_have_status_and_close(self):
+        from importlib.util import find_spec
+
+        for parser in ("h11", "httptools"):
+            if parser == "httptools" and find_spec(parser) is None:
+                continue
+            for body, status in (
+                (b"Content-Length: 5\r\nExpect: 100-continue\r\n\r\n", 413),
+                (b"Transfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n", 413),
+                (b"Transfer-Encoding: chunked\r\n\r\nZZ\r\n", 400),
+            ):
+                with self.subTest(parser=parser, status=status):
+                    proto, transport = await open_connection(echo_app, parser=parser, max_body_size=3)
+                    await pump(proto, b"POST / HTTP/1.1\r\nHost: x\r\n" + body)
+                    self.assertTrue(transport.text.startswith(f"HTTP/1.1 {status} "), transport.text)
+                    self.assertEqual(transport.text.count("HTTP/1.1"), 1)
+                    self.assertTrue(transport.closed)
+                    metrics = proto.server.metrics.snapshot()
+                    self.assertNotIn("keel_client_disconnect_total", metrics)
+                    self.assertIn(str(status), [key[0] for key in metrics["keel_http_errors_total"]])
+
+    async def test_invalid_body_after_response_start_cannot_send_a_second_status(self):
+        async def streaming(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200})
+            await send({"type": "http.response.body", "body": b"first", "more_body": True})
+            await receive()
+
+        proto, transport = await open_connection(streaming, max_body_size=2)
+        await pump(proto, b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                          b"3\r\nabc\r\n0\r\n\r\n")
+        self.assertTrue(transport.aborted)
+        self.assertEqual(transport.text.count("HTTP/1.1"), 1)
+        self.assertIn("200 OK", transport.text)
+
+    async def test_parser_limit_change_retires_idle_keep_alive(self):
+        proto, transport = await open_connection(ok_app)
+        await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        proto.server.apply_config(proto.config.merge(max_header_count=2))
+        self.assertTrue(transport.closed)
+
     async def test_body_queue_and_disconnect(self):
         seen = {}
 

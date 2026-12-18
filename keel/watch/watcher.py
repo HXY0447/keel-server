@@ -55,6 +55,7 @@ class ConfigWatcher:
         path: str | os.PathLike | None,
         *,
         dirs: Iterable[str | os.PathLike] = (),
+        certificates: Iterable[str | os.PathLike] = (),
         interval: float = 1.0,
         debounce: float = 0.3,
         clock: Callable[[], float] = time.monotonic,
@@ -62,6 +63,7 @@ class ConfigWatcher:
     ) -> None:
         self._path = Path(path) if path else None
         self._dirs = [Path(d) for d in dirs]
+        self._certificates = {str(Path(p)) for p in certificates}
         self._interval = max(0.0, interval)
         self._debounce = max(0.0, debounce)
         self._clock = clock
@@ -78,7 +80,7 @@ class ConfigWatcher:
     def enabled(self) -> bool:
         if self._interval <= 0:
             return False
-        return self._path is not None or bool(self._dirs)
+        return self._path is not None or bool(self._dirs or self._certificates)
 
     @property
     def code_changed(self) -> bool:
@@ -90,10 +92,11 @@ class ConfigWatcher:
         new processes can pick it up. Without this flag the arbiter cannot tell
         the two apart and one of them silently does nothing.
         """
-        if self._path is None:
-            return bool(self.changed)
-        config = str(self._path)
-        return any(path != config for path in self.changed)
+        return any(p != str(self._path) and p not in self._certificates for p in self.changed)
+
+    @property
+    def certificates_changed(self) -> bool:
+        return bool(self._certificates.intersection(self.changed))
 
     def poll(self, now: float | None = None) -> bool:
         """Return True once, ``debounce`` seconds after something changed."""
@@ -104,7 +107,9 @@ class ConfigWatcher:
         if now - self._last_scan >= self._interval:
             self._last_scan = now
             self.scans += 1
+            pending = self.changed if self._pending_since is not None else ()
             if self._scan():
+                self.changed = tuple(sorted(set(self.changed).union(pending)))
                 self._pending_since = now
 
         if self._pending_since is None:
@@ -141,6 +146,8 @@ class ConfigWatcher:
         state: dict[str, tuple[int, int]] = {}
         if self._path is not None:
             self._add(state, self._path)
+        for cert in self._certificates:
+            self._add(state, Path(cert))
         budget = self._max_files
         for directory in self._dirs:
             for path in _walk(directory, budget):

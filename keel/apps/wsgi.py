@@ -36,7 +36,7 @@ from keel.apps.wsgi_output import (
     OutputBridge,
     WSGIResponder,
 )
-from keel.errors import ClientDisconnected, RequestBodyTimeout
+from keel.errors import ClientDisconnected, RequestBodyError
 from keel.log import get_logger
 
 log = get_logger("apps.wsgi")
@@ -64,7 +64,6 @@ class WSGIAdapter:
         self.metrics = metrics
         self._recycle = recycle
         self._pool: BoundedExecutor | None = None
-        self._active = 0
         self._started = False
 
     # ---- lifecycle -----------------------------------------------------
@@ -122,7 +121,7 @@ class WSGIAdapter:
         environ = self.build_environ(cycle, pipe)
         state = _TaskState()
         declared = _declared_length(cycle.headers)
-        if declared is not None and declared > int(self.config.max_drain_bytes):
+        if declared is not None and declared > cycle.max_drain_bytes:
             # Too big to throw away later: say so before the head is written,
             # so the client is not invited to reuse the connection.
             cycle.close_after_response()
@@ -145,7 +144,7 @@ class WSGIAdapter:
         def _spawn() -> None:
             nonlocal pump_task
             if pump_task is None:
-                pump_task = loop.create_task(self._pump_body(cycle, pipe))
+                pump_task = loop.create_task(self._pump_body(cycle, pipe, bridge))
 
         if has_body:
             # The body is only pulled when the application asks for it, so a
@@ -174,19 +173,23 @@ class WSGIAdapter:
             self._update_gauges()
             return
 
-        self._active += 1
         try:
             completed = await self._drive(cycle, bridge)
-        except asyncio.CancelledError:
-            bridge.abort()
-            self._note_abandoned(pool, state)
+            if pump_task is not None and pump_task.done():
+                # A body error stops the bridge. Only the request task may
+                # choose between writing an error response and aborting.
+                pump_task.result()
+        except RequestBodyError:
+            # The input pump already released the blocked reader and stopped
+            # output. Let the protocol send the 4xx without a spurious error log.
+            if state.abandon():
+                pool.note_abandoned()
             raise
         except BaseException:
             bridge.abort()
             self._note_abandoned(pool, state)
             raise
         finally:
-            self._active -= 1
             if not pipe.fully_consumed():
                 pipe.feed_abort()
             if pump_task is not None:
@@ -220,7 +223,7 @@ class WSGIAdapter:
             # and throwing it away is what keeps a keep-alive connection usable;
             # if it is too big (or the client stalls) the connection must close,
             # because those bytes would otherwise be parsed as a new request.
-            drained = await self._discard_remaining(pipe, start_pump)
+            drained = await self._discard_remaining(pipe, start_pump, cycle.max_drain_bytes)
             if not drained:
                 cycle.close_after_response()
 
@@ -236,7 +239,7 @@ class WSGIAdapter:
         return await bridge.pump(on_head, on_body)
 
     # ---- body pump -----------------------------------------------------
-    async def _discard_remaining(self, pipe: BodyPipe, start_pump) -> bool:
+    async def _discard_remaining(self, pipe: BodyPipe, start_pump, budget: int) -> bool:
         """Consume an unread request body so keep-alive stays safe.
 
         Bounded twice: by ``max_drain_bytes`` and by a short deadline, because
@@ -247,7 +250,6 @@ class WSGIAdapter:
             return True
         start_pump()
         loop = asyncio.get_running_loop()
-        budget = int(self.config.max_drain_bytes)
         deadline = loop.time() + _DRAIN_DEADLINE
         dropped = 0
         while dropped < budget:
@@ -259,7 +261,7 @@ class WSGIAdapter:
             await asyncio.sleep(0.005)
         return pipe.at_eof()
 
-    async def _pump_body(self, cycle, pipe: BodyPipe) -> None:
+    async def _pump_body(self, cycle, pipe: BodyPipe, bridge: OutputBridge) -> None:
         try:
             while True:
                 message = await cycle.receive()
@@ -275,15 +277,10 @@ class WSGIAdapter:
         except asyncio.CancelledError:
             pipe.feed_abort()
             raise
-        except RequestBodyTimeout as exc:
-            # A stalled upload. The response head may already be owned by the
-            # application thread (it can call start_response before reading), so
-            # a 408 cannot be injected safely from here - closing the connection
-            # is the honest signal, and it unparks the thread's blocking read.
-            log.warning("%s; closing the connection", exc)
+        except RequestBodyError:
+            bridge.abort()
             pipe.feed_abort()
-            if not cycle.writer.headers_sent:
-                cycle.writer.abort()
+            raise
         except ClientDisconnected:
             pipe.feed_abort()
         except Exception:  # pragma: no cover - defensive

@@ -374,6 +374,15 @@ class ReloadTests(unittest.TestCase):
         # with zero replacements).
         self.assertEqual(sum_series(body, "keel_workers_replaced_total"), 2.0, body)
 
+    def test_four_workers_can_be_replaced_and_then_shrunk(self):
+        server = self.start(workers=4, min_healthy_ratio=1.0)
+        for version, workers in ((2, 4), (3, 2), (4, 1)):
+            self.write_config(server.config_path, workers=workers, min_healthy_ratio=1.0, threads=3)
+            message = f"configuration reloaded (v{version}, {workers} worker"
+            self.assertTrue(wait_until(lambda: message in server.log(), 30), server.log())
+            self.assertTrue(server.get().startswith(b"HTTP/1.1 200"))
+        self.assertEqual(len(server.alive_worker_pids()), 1)
+
     def test_bad_config_keeps_the_old_one(self):
         server = self.start()
         port = server.metrics_port()
@@ -883,6 +892,28 @@ class TlsReloadTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def test_same_path_rotation_reaches_every_worker(self):
+        from tests.support import CERT, CERT2, KEY, KEY2, cert_der, peer_cert_der
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cert, key = directory / "cert.pem", directory / "key.pem"
+        cert.write_bytes(Path(CERT).read_bytes())
+        key.write_bytes(Path(KEY).read_bytes())
+        config = directory / "keel.toml"
+        self.write_config(config, str(cert), str(key))
+        server = SupervisedServer(config=config)
+        self.addCleanup(server.cleanup)
+        self.assertTrue(server.wait_ready(), server.log())
+        before = sorted(server.alive_worker_pids())
+        self.assertEqual(peer_cert_der(server.port), cert_der(CERT))
+        cert.write_bytes(Path(CERT2).read_bytes())
+        key.write_bytes(Path(KEY2).read_bytes())
+        self.assertTrue(wait_until(lambda: "configuration applied (v2" in server.log(), 15),
+                        server.log())
+        for _ in range(6):
+            self.assertEqual(peer_cert_der(server.port), cert_der(CERT2))
+        self.assertEqual(sorted(server.alive_worker_pids()), before)
+
     def test_a_new_certificate_is_presented_after_a_reload(self):
         from tests.support import CERT, CERT2, KEY, KEY2, cert_der, peer_cert_der, tls_request
 
@@ -908,7 +939,7 @@ class TlsReloadTests(unittest.TestCase):
 
         self.write_config(path, CERT2, KEY2)
         reloaded = wait_until(
-            lambda: "TLS certificate reloaded" in server.log(), timeout=60.0
+            lambda: "configuration applied (v2" in server.log(), timeout=60.0
         )
         self.assertTrue(reloaded, server.log())
 

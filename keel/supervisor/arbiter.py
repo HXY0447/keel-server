@@ -135,6 +135,8 @@ class Arbiter:
         #: they started with, which is how the rollout tells old from new.
         self._config_version = 1
         self._rollout = None
+        self._rollout_previous = None
+        self._partial_rollout = False
         self._watcher = None
         self._reload_times: list[float] = []
         self._cooldown_until = 0.0
@@ -144,6 +146,9 @@ class Arbiter:
         self._config_version_gauge = 1
         self._ack_deadline: dict[int, float] = {}
         self._last_reload_seconds = 0.0
+        self._ack_started = 0.0
+        self._sync_failed = False
+        self._pending_reload: tuple[str, bool, bool] | None = None
 
         self.exit_code = int(ExitCode.OK)
 
@@ -211,16 +216,24 @@ class Arbiter:
         )
 
     def _start_watcher(self) -> None:
+        certs = []
+        if self.cfg.tls_certfile:
+            certs.extend((self.cfg.tls_certfile, self.cfg.tls_keyfile))
+            for entry in self.cfg.tls_sni:
+                certs.extend((entry["certfile"], entry["keyfile"]))
         watcher = ConfigWatcher(
             self.cfg.config_path,
             dirs=self.cfg.reload_dirs,
+            certificates=certs,
             interval=self.cfg.reload_interval,
             debounce=self.cfg.reload_debounce,
             clock=self._clock,
         )
         if not watcher.enabled:
+            self._watcher = None
             log.debug("file watching disabled")
             return
+        watcher.poll(self._clock())
         self._watcher = watcher
         log.debug(
             "watching %s (interval %.1fs, debounce %.2fs)",
@@ -377,6 +390,7 @@ class Arbiter:
         if self._stopping:
             # During shutdown the sequence in ``_shutdown`` owns escalation;
             # running the health policy here would fight it.
+            self._flush_channels()
             return
         intents = pol.evaluate_health(self.table, now, self.policy)
         self._execute_intents(intents, now)
@@ -572,18 +586,24 @@ class Arbiter:
             log.error(
                 "worker %d failed to boot: %s", handle.wid, handle.boot_error
             )
+            if self._replacement_failed(handle, handle.boot_error):
+                return
             self._fatal = f"worker {handle.wid} failed to boot: {handle.boot_error}"
             self._exit_code = int(code)
             self._stopping = True
             return
 
         if frame.kind == Message.CONFIG_ACK:
-            version = _json(frame).get("version")
-            # Only the *acknowledged* version: ``config_version`` records what
-            # the worker booted with and drives the rollout's old/new split.
-            handle.acked_version = int(version or handle.acked_version)
-            self._ack_deadline.pop(handle.wid, None)
-            log.debug("worker %d applied v%s in place", handle.wid, version)
+            payload = _json(frame)
+            if payload.get("version") != self._config_version or handle.wid not in self._ack_deadline:
+                return  # late or duplicate acknowledgement
+            if "error" in payload:
+                self._ack_failed(handle.wid, payload["error"])
+            else:
+                handle.acked_version = self._config_version
+                del self._ack_deadline[handle.wid]
+                if not self._ack_deadline and not self._sync_failed:
+                    self._applied(self._ack_started)
             return
 
         if frame.kind == Message.METRICS:
@@ -966,11 +986,19 @@ class Arbiter:
     def _run_timers(self, now: float) -> None:
         if self._stopping:
             return
+        for wid, deadline in list(self._ack_deadline.items()):
+            if now >= deadline:
+                self._ack_failed(wid, "timed out")
+        if self._pending_reload and not self._ack_deadline and not self._rollout:
+            reason, force, tls = self._pending_reload
+            self._pending_reload = None
+            self._request_reload(reason, force_rollout=force, reload_tls=tls)
         if self._watcher is not None and self._watcher.poll(now):
             # A config edit is settled by diffing two snapshots; a code edit is
             # invisible to that diff, so it needs new processes or it is a no-op.
             self._request_reload(
-                "file change", force_rollout=self._watcher.code_changed
+                "file change", force_rollout=self._watcher.code_changed,
+                reload_tls=self._watcher.certificates_changed,
             )
         if self._rollout is not None:
             self._drive_rollout(now)
@@ -986,30 +1014,21 @@ class Arbiter:
     # ==================================================================
     # reload
     # ==================================================================
-    def _request_reload(self, reason: str, *, force_rollout: bool = False) -> None:
-        """Entry point for SIGHUP and for a watched file change.
-
-        ``force_rollout`` replaces the workers even when nothing changed. No
-        signal drives it: SIGWINCH used to, and a terminal resize must not cost
-        a rollout. It stays as the primitive an admin action (or a test) can use
-        to recycle workers on purpose.
-        """
+    def _request_reload(
+        self, reason: str, *, force_rollout: bool = False, reload_tls: bool = False
+    ) -> None:
         if self._stopping:
             return
-        now = self._clock()
-        if self._throttled(now):
-            self._count_failure("throttled")
-            log.warning(
-                "reload requested (%s) but %d reloads happened within %.0fs; "
-                "cooling down for %.0fs",
-                reason,
-                self.cfg.reload_throttle_max,
-                self.cfg.reload_throttle_window,
-                self.cfg.reload_cooldown,
-            )
+        reload_tls |= reason == "SIGHUP" and bool(self.cfg.tls_certfile)
+        if self._ack_deadline or self._rollout:
+            # Coalesce saves made while the previous version is in flight.
+            if self._pending_reload:
+                _, force, tls = self._pending_reload
+                force_rollout |= force
+                reload_tls |= tls
+            self._pending_reload = (reason, force_rollout, reload_tls)
             return
-        self._reload_times.append(now)
-        self._reload(reason, force_rollout=force_rollout)
+        self._reload(reason, force_rollout=force_rollout, reload_tls=reload_tls)
 
     def _throttled(self, now: float) -> bool:
         if now < self._cooldown_until:
@@ -1021,24 +1040,23 @@ class Arbiter:
             return True
         return False
 
-    def _reload(self, reason: str, *, force_rollout: bool = False) -> None:
+    def _reload(
+        self, reason: str, *, force_rollout: bool = False, reload_tls: bool = False
+    ) -> None:
         started = self._clock()
-        if self._rollout is not None:
-            # Two rollouts at once would each try to own the worker table.
-            log.warning(
-                "reload (%s) ignored: a rollout (v%d) is still running",
-                reason,
-                self._rollout.version,
-            )
-            self._count_failure("in_progress")
-            return
-
-        fresh = self._load_candidate()
+        fresh = self.cfg if reload_tls and self.cfg.config_path is None else self._load_candidate()
         if fresh is None:
             return
 
         changes = diff(self.cfg, fresh)
-        if changes.is_empty and not force_rollout:
+        if bool(fresh.apps) != bool(self.cfg.apps):
+            self._count_failure("immutable")
+            log.error("switching between a positional app and [[apps]] requires a restart")
+            return
+        reload_tls = (reload_tls or self._sync_failed) and bool(fresh.tls_certfile)
+        if changes.is_empty and not (
+            force_rollout or reload_tls or self._sync_failed or self._partial_rollout
+        ):
             log.info("reload (%s): configuration is unchanged", reason)
             return
         if changes.is_empty and force_rollout and self.cfg.preload:
@@ -1073,17 +1091,47 @@ class Arbiter:
                 "as strict (workers are replaced, the master is not)"
             )
 
+        if self._throttled(started):
+            self._count_failure("throttled")
+            log.warning("reload (%s) throttled for %.1fs", reason, self.cfg.reload_cooldown)
+            return
         log.info("reloading configuration (%s): %s", reason, changes.describe())
 
-        # 1. HOT-M: the master applies immediately; the next tick sees it.
+        previous = self.cfg
+        if not self._apply_master(fresh, changes):
+            return
+        self._reload_times.append(started)
+
+        # A replacement receives the entire snapshot at boot. Never send
+        # structural changes to workers that are still serving the old app.
+        self._config_version += 1
+        retry = self._sync_failed
+        self._sync_failed = False
+        if changes.needs_rollout or force_rollout or self._partial_rollout:
+            self._rollout_previous = previous
+            self._start_rollout(fresh, started)
+            return
+        if changes.hot_w or reload_tls or retry:
+            self._ack_started = started
+            self._broadcast_config(fresh, reload_tls=reload_tls)
+        if not self._ack_deadline and not self._sync_failed:
+            self._applied(started)
+
+    def _apply_master(self, fresh, changes) -> bool:
+        # Validate a new monitoring bind before committing other settings.
         if changes.hot_m.keys() & {"metrics_enabled", "metrics_bind", "enable_debug_endpoints"}:
             try:
                 self._configure_endpoint(fresh)
             except (OSError, ValueError, OverflowError) as exc:
                 self._count_failure("metrics_bind")
                 log.error("reload rejected, keeping previous monitoring endpoint: %s", exc)
-                return
+                return False
         self.cfg = fresh
+        self._max_snapshot_age = max(5.0, 3 * fresh.heartbeat_interval)
+        if (changes.hot_m.keys() & {"reload_interval", "reload_dirs", "reload_debounce"}
+                or changes.hot_w.keys() & {"tls_certfile", "tls_keyfile"}
+                or changes.roll.keys() & {"tls_sni", "tls_certfile", "tls_keyfile"}):
+            self._start_watcher()
         self.policy = pol.HealthPolicy.from_config(fresh)
         self.flaps = pol.FlapDetector(
             window=fresh.flap_window, threshold=fresh.flap_threshold
@@ -1093,23 +1141,21 @@ class Arbiter:
                 self._listener.listen(fresh.backlog)
             except OSError as exc:  # pragma: no cover - unusual
                 log.warning("cannot apply new backlog: %s", exc)
+        return True
 
-        # 2. HOT-W: workers apply in place, no restart.
-        if changes.hot_w:
-            self._broadcast_config(fresh)
+    def _applied(self, started: float) -> None:
+        self._config_version_gauge = self._config_version
+        self._reloads_ok += 1
+        self._last_reload_seconds = self._clock() - started
+        log.info("configuration applied (v%d, %.0fms)", self._config_version,
+                 self._last_reload_seconds * 1000)
 
-        # 3. ROLL / capacity: replace workers, oldest first.
-        self._config_version += 1
-        if changes.needs_rollout or force_rollout:
-            self._start_rollout(fresh, started)
-        else:
-            self._config_version_gauge = self._config_version
-            self._reloads_ok += 1
-            self._last_reload_seconds = self._clock() - started
-            log.info(
-                "configuration applied (v%d, %.0fms)", self._config_version,
-                (self._clock() - started) * 1000,
-            )
+    def _ack_failed(self, wid: int, reason: str) -> None:
+        self._ack_deadline.pop(wid, None)
+        if not self._sync_failed:
+            self._count_failure("ack")
+        self._sync_failed = True
+        log.warning("worker %d did not apply v%d: %s", wid, self._config_version, reason)
 
     def _load_candidate(self):
         """Build a fresh snapshot from disk. Any failure keeps the old one."""
@@ -1130,29 +1176,23 @@ class Arbiter:
             return None
         return fresh
 
-    def _broadcast_config(self, fresh) -> None:
-        payload = {"version": self._config_version + 1, "config": fresh.to_dict()}
+    def _broadcast_config(self, fresh, *, reload_tls: bool = False) -> None:
+        payload = {"version": self._config_version, "config": fresh.to_dict(),
+                   "reload_tls": reload_tls}
         for handle in list(self.table.live()):
             channel = handle.channel
-            if channel is None:  # pragma: no cover - mid-teardown
-                continue
             try:
-                channel.ctl.send_json(Message.CONFIG, payload)
+                queued = channel is not None and channel.ctl.send_json(Message.CONFIG, payload)
+            except ChannelError:
+                queued = False
+            if queued:
                 self._ack_deadline[handle.wid] = self._clock() + _CONFIG_ACK_TIMEOUT
-            except ChannelFull:
-                # It keeps running the old values - degraded, not broken. The
-                # rollout (if any) will replace it anyway.
-                log.warning(
-                    "worker %d did not receive the config update "
-                    "(control channel full); it keeps v%d",
-                    handle.wid,
-                    handle.config_version,
-                )
-                self._count_failure("ack")
+            else:
+                self._ack_failed(handle.wid, "control channel unavailable")
 
     def _start_rollout(self, fresh, started: float) -> None:
         target = max(1, int(fresh.workers))
-        min_healthy = max(1, int(target * fresh.min_healthy_ratio))
+        min_healthy = max(1, math.ceil(target * fresh.min_healthy_ratio))
         surge = max(1, math.ceil(target * 0.25))
         max_draining = max(1, target // 4)
         self._rollout = Rollout(
@@ -1179,8 +1219,11 @@ class Arbiter:
             live=list(self.table.live()),
             now=now,
             boot_timeout=self.cfg.boot_timeout,
+            stall_timeout=self.cfg.boot_timeout + self.cfg.drain_grace + _TERM_GRACE,
         )
         if action is Step.SPAWN:
+            if now < self._spawn_gate:
+                return
             self._spawn_one(now)
             rollout.spawned += 1
         elif action is Step.DRAIN:
@@ -1201,13 +1244,7 @@ class Arbiter:
                 rollout.version,
             )
         elif action is Step.FAILED:
-            self._count_failure("roll")
-            log.error(
-                "rolling replacement aborted: %s. Workers already replaced keep "
-                "running the new configuration; the rest keep the old one.",
-                rollout.abort_reason,
-            )
-            self._rollout = None
+            self._abort_rollout(rollout.abort_reason)
         elif action is Step.FINISHED:
             elapsed = now - rollout.started_at
             self._config_version_gauge = rollout.version
@@ -1220,6 +1257,34 @@ class Arbiter:
                 elapsed,
             )
             self._rollout = None
+            self._rollout_previous = None
+            self._partial_rollout = False
+
+    def _replacement_failed(self, handle: WorkerHandle, reason: str) -> bool:
+        """A failed probe must not shut down a healthy serving pool."""
+        if (self._rollout is None or not self._rollout.is_new(handle)
+                or handle.ready_at is not None or handle.expected_exit):
+            return False
+        handle.expected_exit = True
+        self._abort_rollout(f"worker {handle.wid} failed before READY: {reason}")
+        return True
+
+    def _abort_rollout(self, reason: str) -> None:
+        self._count_failure("roll")
+        log.error("rolling replacement aborted: %s", reason)
+        previous = self._rollout_previous
+        # If part of the pool already changed, only another full replacement
+        # can establish a single version. A HOT-W ACK would be insufficient.
+        self._partial_rollout |= any(
+            self._rollout.is_new(h) and not h.expected_exit for h in self.table.live()
+        )
+        self._rollout = None
+        self._rollout_previous = None
+        if previous is not None:
+            # Keep serving workers alive. Spawn any missing capacity from
+            # the previous snapshot, and allow the next edit to retry.
+            if not self._apply_master(previous, diff(self.cfg, previous)):
+                log.error("cannot restore previous master configuration")
 
     def _count_failure(self, reason: str) -> None:
         self._reload_failures[reason] = self._reload_failures.get(reason, 0) + 1
@@ -1297,6 +1362,8 @@ class Arbiter:
         if handle.exit_handled:
             return
         handle.exit_handled = True
+        if handle.wid in self._ack_deadline:
+            self._ack_failed(handle.wid, "worker exited")
         handle.mark_exited(now, code, sig)
         self._close_channel(handle)
         self.table.remove(handle.wid)
@@ -1311,6 +1378,8 @@ class Arbiter:
             log.info(
                 "worker %d (pid=%d) exited: %s", handle.wid, handle.pid, handle.describe_exit()
             )
+            return
+        if self._replacement_failed(handle, handle.describe_exit()):
             return
         if action is pol.RestartAction.FATAL:
             log.error(
@@ -1403,11 +1472,11 @@ class Arbiter:
 
         if not self._force:
             deadline = start + self.cfg.graceful_timeout
-            while self.table.live() and self._clock() < deadline:
+            while not self._force and self.table.live() and self._clock() < deadline:
                 self._poll_once(0.05)
 
             remaining = self.table.live()
-            if remaining:
+            if remaining and not self._force:
                 log.warning(
                     "%d worker(s) still draining after %.1fs; sending SIGTERM%s",
                     len(remaining),
@@ -1421,9 +1490,9 @@ class Arbiter:
                     assert self._spawner is not None
                     self._spawner.interrupt(handle.pid)
                 term_deadline = self._clock() + _TERM_GRACE
-                while self.table.live() and self._clock() < term_deadline:
+                while not self._force and self.table.live() and self._clock() < term_deadline:
                     self._poll_once(0.05)
-        else:
+        if self._force:
             log.warning("forced shutdown: abandoning in-flight work")
             # Tell the workers *why* before killing them: a SHUTDOWN_NOW makes
             # each one close its listener and abort its connections, which the

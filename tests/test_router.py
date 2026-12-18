@@ -52,6 +52,12 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(router.match("other.example.com", "/x").spec.name, "wild")
         self.assertEqual(router.match(None, "/x").spec.name, "wild")
 
+    def test_ipv6_authority_with_port(self):
+        for host in ("::1", "[::1]"):
+            router = _router(AppSpec.from_config(0, {"module": "x", "hosts": [host]}))
+            self.assertIsNotNone(router.match("[::1]:8000", "/"))
+            self.assertIsNone(router.match("[::2]:8000", "/"))
+
     def test_host_mismatch_without_wildcard_is_no_match(self):
         router = _router(
             AppSpec(name="tenant", module="y", mount="/", hosts=("a.example",))

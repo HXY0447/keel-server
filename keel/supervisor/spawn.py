@@ -86,7 +86,6 @@ class SpawnResult:
 
 class Spawner:
     supports_preload = False
-    supports_signals = True
 
     def __init__(self, listener: socket.socket, config) -> None:
         self.listener = listener
@@ -289,7 +288,6 @@ def worker_process_entry(spec: WorkerSpec, listener, ctl, hb) -> None:  # pragma
 
 
 class ProcessSpawner(Spawner):
-    supports_signals = False
 
     def __init__(self, listener: socket.socket, config) -> None:
         super().__init__(listener, config)

@@ -656,9 +656,3 @@ def _timestamp(now: float) -> str:
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
     )
-
-
-def process_tag(wid: int | None = None) -> str:
-    """``w3/4512`` style tag, matching the log prefix used elsewhere."""
-    pid = os.getpid()
-    return f"w{wid}/{pid}" if wid is not None else f"pid={pid}"

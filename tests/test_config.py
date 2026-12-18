@@ -46,6 +46,48 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.port, 9999)
         self.assertFalse(cfg.lifespan)
 
+    def test_environment_arrays_and_invalid_values(self):
+        env = load_env({
+            "KEEL_RELOAD_DIRS": "./src, ./plugins",
+            "KEEL_TLS_ALPN": '["http/1.1"]',
+            "KEEL_APPS": '[{"module":"example:app"}]',
+        })
+        self.assertEqual(env["reload_dirs"], ("./src", "./plugins"))
+        self.assertEqual(env["tls_alpn"], ("http/1.1",))
+        self.assertEqual(env["apps"], ({"module": "example:app"},))
+        for key in ("PORT", "MAX_BODY_SIZE", "APPS", "PRELOAD", "REQUEST_TIMEOUT"):
+            with self.assertRaises(ConfigValidationError):
+                load_env({"KEEL_" + key: "invalid"})
+
+    def test_invalid_types_and_ranges_are_configuration_errors(self):
+        for key in (
+            "graceful_timeout", "drain_grace", "probe_grace", "lifespan_timeout",
+            "flap_window", "reload_debounce", "reload_throttle_window", "reload_cooldown",
+            "drain_idle_grace", "max_drain_bytes", "max_request_line", "max_header_size",
+        ):
+            with self.subTest(key=key), self.assertRaises(ConfigValidationError):
+                Config(**{key: -1}).validate()
+        for opts in ({"port": "123"}, {"workers": True}, {"reload_dirs": "./src"},
+                     {"boot_timeout": float("nan")}, {"tls_sni": ("bad",)}):
+            with self.assertRaises(ConfigValidationError):
+                Config(**opts).validate()
+
+    def test_unknown_and_internal_keys_warn_without_changing_the_config(self):
+        with self.assertLogs("keel.config.loader", "WARNING") as logs:
+            self.assertEqual(load_env({"KEEL_WORKRES": "3", "KEEL_OVERRIDES": "x"}), {})
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "bad.toml"
+                p.write_text('config_path = "x"\nworkres = 3\n', encoding="utf-8")
+                self.assertEqual(load_file(p), {})
+        self.assertEqual(len(logs.output), 4)
+
+    def test_positional_app_conflicts_with_mounts(self):
+        from keel.api import run
+        from keel.errors import ConfigError
+
+        with self.assertRaisesRegex(ConfigError, "either"):
+            run("one:app", apps=[{"module": "two:app"}])
+
     def test_toml_file_and_section(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "keel.toml"

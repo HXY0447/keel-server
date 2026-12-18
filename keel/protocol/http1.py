@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import time
+from urllib.parse import unquote_to_bytes, urlsplit
 
-from keel.errors import ClientDisconnected, RequestBodyTimeout
+from keel.errors import ClientDisconnected, RequestBodyError
 from keel.log import get_logger
 from keel.protocol.cycle import RequestCycle
-from urllib.parse import unquote_to_bytes
 
 from keel.protocol.events import (
     NEED_DATA,
@@ -46,6 +46,10 @@ _ROUTE_OTHER = "__default__"
 _NO_MATCH = object()
 
 
+class _RequestTimedOut(Exception):
+    """Only the server deadline can raise this, not application I/O."""
+
+
 class HTTP1Protocol(asyncio.Protocol):
     def __init__(self, server) -> None:
         self.server = server
@@ -55,7 +59,6 @@ class HTTP1Protocol(asyncio.Protocol):
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
-        self._closing = False
         #: Refused before it ever served anything (capacity limit): the
         #: connection counters were never incremented, so they must not be
         #: decremented either.
@@ -334,6 +337,11 @@ class HTTP1Protocol(asyncio.Protocol):
         if self.transport is not None and not self.transport.is_closing():
             self.transport.close()
 
+    def retire_parser(self) -> None:
+        """Finish current HTTP work under its original limits. Leave upgraded sockets alone."""
+        if self._websocket is None:
+            self.begin_drain()
+
     def begin_drain(self, *, idle_grace: float = 0.0) -> None:
         """Stop taking new requests; finish what is already here."""
         self._draining = True
@@ -445,6 +453,22 @@ class HTTP1Protocol(asyncio.Protocol):
         if head is None:
             return False
         headers, complete = head
+        if start.target.startswith((b"h", b"H")) and start.target[:8].lower().startswith(
+            (b"http://", b"https://")
+        ):
+            # Absolute-form uses the target authority, including for routing.
+            try:
+                url = urlsplit(start.target)
+                if not url.hostname or url.username is not None or url.fragment:
+                    raise ValueError
+                _ = url.port  # validate the optional port
+            except ValueError:
+                self._fail(400, "Invalid absolute request target")
+                return False
+            target = (url.path or b"/") + (b"?" + url.query if url.query else b"")
+            start = RequestStart(start.method, target, start.http_version)
+            headers = [(k, v) for k, v in headers if k.lower() != b"host"]
+            headers.append((b"host", url.netloc))
         self._cancel_timer()
         self._requests += 1
         self._drained = 0
@@ -459,6 +483,11 @@ class HTTP1Protocol(asyncio.Protocol):
         # Reset per request: a keep-alive connection can serve several mounts,
         # and a stale name would mislabel both the metrics and the access line.
         self._app_name = ""
+        if self.config.max_body_size is not None:
+            for name, value in headers:
+                if name == b"content-length" and int(value) > self.config.max_body_size:
+                    await self._refuse(start, 413, b"request body exceeds limit", phase="body")
+                    return False
         mount = self._resolve_mount(start, headers)
         if mount is _NO_MATCH:
             # The router owns the 404: an application must never be asked about
@@ -498,29 +527,28 @@ class HTTP1Protocol(asyncio.Protocol):
         started = time.monotonic()
         try:
             await self._run_app(cycle)
-        except asyncio.TimeoutError:
+        except _RequestTimedOut:
             cycle.timed_out = True
+            cycle.close_after_response()
             self._http_errors().inc(code="500", phase="app")
             log.warning("request timed out after %.1fs", self.config.request_timeout or 0)
-        except RequestBodyTimeout as exc:
-            # 408 when there is still a message we can frame, otherwise the
-            # response is already on the wire and only aborting is honest.
-            if cycle.writer.headers_sent:
+        except RequestBodyError as exc:
+            if writer.headers_sent:
                 self.abort()
             else:
-                self._http_errors().inc(code="408", phase="body")
-                cycle.close_after_response()
-                body = str(exc).encode("utf-8", "replace")[:512]
-                cycle.start_response(408, [
-                    (b"content-type", b"text/plain; charset=utf-8"),
-                    (b"content-length", str(len(body)).encode("ascii")),
-                ])
-                await cycle.write_body(body, more=False)
+                # A parser may already be in its error state. Use the same
+                # independent error framing as a failure while reading headers.
+                writer.status = exc.status
+                writer.bytes_sent = self._fail(
+                    exc.status, str(exc), phase="body", head_only=writer.head_request
+                )
         except ClientDisconnected:
             self._client_disconnects().inc(phase="app")
             # A TLS write can fail before connection_lost marks us closed.
             self.close()
         except Exception:
+            if writer.headers_sent and not writer.finished:
+                self.abort()
             log.exception("application raised")
             self._http_errors().inc(code="500", phase="app")
         finally:
@@ -553,7 +581,7 @@ class HTTP1Protocol(asyncio.Protocol):
         if pending:
             task.cancel()
             task.add_done_callback(_consume_task)
-            raise asyncio.TimeoutError
+            raise _RequestTimedOut
         task.result()
 
     def _resolve_request_id(self, headers) -> str:
@@ -692,6 +720,7 @@ class HTTP1Protocol(asyncio.Protocol):
         retry_after: bool = False,
         extra=(),
         count_error: bool = True,
+        phase: str = "admission",
     ) -> None:
         """Answer a request the server itself handles, then close.
 
@@ -702,7 +731,7 @@ class HTTP1Protocol(asyncio.Protocol):
         """
         started = time.monotonic()
         if count_error:
-            self._http_errors().inc(code=str(status), phase="admission")
+            self._http_errors().inc(code=str(status), phase=phase)
         head = (
             b"HTTP/1.1 %d %s\r\n" % (status, reason_phrase(status))
             + b"content-type: text/plain; charset=utf-8\r\n"
@@ -728,9 +757,11 @@ class HTTP1Protocol(asyncio.Protocol):
         self.close()
 
     # ---- error paths ---------------------------------------------------
-    def _fail(self, status: int, message: str, *, phase: str = "parse") -> None:
+    def _fail(
+        self, status: int, message: str, *, phase: str = "parse", head_only: bool = False
+    ) -> int:
         if self._closed:
-            return
+            return 0
         self._http_errors().inc(code=str(status), phase=phase)
         body = message.encode("utf-8", "replace")[:512]
         head = (
@@ -740,15 +771,13 @@ class HTTP1Protocol(asyncio.Protocol):
             f"connection: close\r\n\r\n"
         ).encode("latin-1")
         try:
-            self.write(head + body)
+            self.write(head if head_only else head + body)
         except ClientDisconnected:
-            return
+            self.close()
+            return 0
         self._keep_alive = False
-        self._closed = True
-        self._cancel_timer()
-        self.disconnected.set()
-        if self.transport is not None and not self.transport.is_closing():
-            self.transport.close()
+        self.close()
+        return 0 if head_only else len(body)
 
     def _on_header_timeout(self) -> None:
         self._timer = None

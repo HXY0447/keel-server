@@ -18,7 +18,7 @@ class ExitCode(enum.IntEnum):
     APP_LOAD = 4
     BIND = 5
     DRAIN_TIMEOUT = 6
-    MAX_REQUESTS = 7
+    MAX_REQUESTS = 7  # Reserved for planned worker recycling.
     MASTER_LOST = 8
     #: A worker gave up on itself: WSGI threads could not be reclaimed. The
     #: master treats it as an unexpected exit and spawns a replacement.
@@ -63,14 +63,19 @@ class ClientDisconnected(KeelError):
     """The peer went away; not a server fault."""
 
 
-class RequestBodyTimeout(ClientDisconnected):
-    """``body_timeout`` expired while waiting for the next body chunk.
+class RequestBodyError(KeelError):
+    """Request parsing failed while the application was consuming the body."""
 
-    A subclass of :class:`ClientDisconnected` on purpose: a stalled uploader
-    looks like a vanished one to everything downstream (the WSGI body pipe, the
-    adapter's error handling), but the connection layer can still tell them
-    apart and answer 408 when nothing has been written yet.
-    """
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class RequestBodyTimeout(RequestBodyError):
+    """The upload stalled between body chunks."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, 408)
 
 
 class ProtocolViolation(KeelError):

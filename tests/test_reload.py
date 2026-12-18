@@ -81,6 +81,32 @@ def worker(wid: int, *, version: int, state=WorkerState.READY, spawned: float = 
 
 
 class RolloutTests(unittest.TestCase):
+    def test_rollouts_converge_with_bounded_capacity(self):
+        import math
+
+        for target in range(1, 17):
+            for initial in {1, target, target + 1, 2 * target}:
+                for ratio in (0.25, 0.5, 0.75, 1.0):
+                    floor = math.ceil(target * ratio)
+                    surge = math.ceil(target / 4)
+                    r = Rollout(target, 2, floor, surge)
+                    live = [worker(i, version=1) for i in range(initial)]
+                    for tick in range(100):
+                        action, victim = r.step(live=live, now=tick, boot_timeout=10)
+                        if action is Step.FINISHED:
+                            break
+                        if action is Step.SPAWN:
+                            self.assertLess(len(live), target + surge)
+                            live.append(worker(initial + tick, version=2))
+                        elif action is Step.DRAIN:
+                            live.remove(victim)
+                            self.assertGreaterEqual(len(live), floor)
+                        else:
+                            self.fail((initial, target, ratio, action, r.state))
+                    self.assertIs(r.state, RolloutState.DONE)
+                    self.assertEqual(len(live), target)
+                    self.assertTrue(all(r.is_new(h) for h in live))
+
     def test_scale_up_before_anything_is_drained(self):
         rollout = Rollout(target=2, version=2, min_healthy=1, surge=1)
         live = [worker(1, version=1), worker(2, version=1)]
@@ -112,6 +138,13 @@ class RolloutTests(unittest.TestCase):
         self.assertIn("before becoming ready", rollout.abort_reason)
         # The old workers were never asked to leave.
         self.assertEqual(rollout.drained, 0)
+
+    def test_rollout_that_cannot_progress_releases_capacity_control(self):
+        r = Rollout(target=1, version=2, min_healthy=1)
+        live = [worker(1, version=1, state=WorkerState.DRAINING), worker(2, version=2)]
+        self.assertIs(r.step(live=live, now=0, boot_timeout=5)[0], Step.WAIT)
+        self.assertIs(r.step(live=live, now=6, boot_timeout=5)[0], Step.FAILED)
+        self.assertIn("no progress", r.abort_reason)
 
     def test_a_worker_that_never_becomes_ready_times_out(self):
         rollout = Rollout(target=1, version=2, min_healthy=1)

@@ -145,7 +145,6 @@ class BoundedExecutor:
             self._closed = True
             # Threads that are already running keep their slots; nothing new can
             # be admitted, and the loop stops calling submit() before this runs.
-            self._slots = threading.BoundedSemaphore(1)
         self._executor.shutdown(wait=wait, cancel_futures=True)
         if wait and timeout is not None:  # pragma: no cover - informative only
             for thread in list(getattr(self._executor, "_threads", ())):

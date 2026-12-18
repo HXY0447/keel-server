@@ -283,6 +283,10 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await peer_der(), cert_der(CERT))
 
+        with self.assertRaises(ConfigError):
+            server.apply_config(dataclasses.replace(server.config, tls_certfile=CERT2))
+        self.assertEqual(await peer_der(), cert_der(CERT))
+
         server.apply_config(
             dataclasses.replace(server.config, tls_certfile=CERT2, tls_keyfile=KEY2)
         )

@@ -219,6 +219,91 @@ def make_arbiter(config: Config, spawner: FakeSpawner = None, clock: FakeClock =
     return arb, spawner, clock
 
 
+class ReloadAcknowledgementTests(unittest.TestCase):
+    def setUp(self):
+        arb, self.spawner, self.clock = make_arbiter(make_config(workers=1))
+        self.arb = arb
+        self.addCleanup(arb._cleanup)
+        arb._fill_capacity()
+        self.worker = self.spawner.worker(1)
+        self.worker.send_ready()
+        arb._tick()
+        arb._load_candidate = lambda: arb.cfg.merge(drain_idle_grace=2.0)
+
+    def test_waits_for_a_matching_ack_before_reporting_success(self):
+        arb = self.arb
+        arb._request_reload("test")
+        self.assertEqual(arb._reloads_ok, 0)
+        self.worker.hb_child.send_json(Message.CONFIG_ACK, {"version": 1})
+        arb._tick()
+        self.assertEqual(arb._config_version_gauge, 1)
+        self.worker.hb_child.send_json(Message.CONFIG_ACK, {"version": 2})
+        arb._tick()
+        self.assertEqual(arb._config_version_gauge, 2)
+        self.assertEqual(arb._reloads_ok, 1)
+
+    def test_timeout_is_counted_once_and_unchanged_candidate_can_retry(self):
+        arb = self.arb
+        arb._request_reload("test")
+        self.clock.advance(3)
+        arb._tick()
+        arb._tick()
+        self.assertFalse(arb._ack_deadline)
+        self.assertEqual(arb._reload_failures["ack"], 1)
+        self.assertEqual(arb._reloads_ok, 0)
+        arb._request_reload("retry")
+        self.assertIn(1, arb._ack_deadline)
+        self.worker.hb_child.send_json(Message.CONFIG_ACK, {"version": 3, "error": "rejected"})
+        arb._tick()
+        self.assertEqual(arb._reload_failures["ack"], 2)
+        self.assertEqual(arb._config_version_gauge, 1)
+
+    def test_exiting_worker_leaves_no_ack_deadline(self):
+        self.arb._request_reload("test")
+        self.spawner.crash(1)
+        self.arb._tick()
+        self.assertFalse(self.arb._ack_deadline)
+        self.assertEqual(self.arb._reloads_ok, 0)
+
+    def test_noop_does_not_throttle_and_heartbeat_updates_the_age_limit(self):
+        arb = self.arb
+        arb._load_candidate = lambda: arb.cfg
+        for _ in range(6):
+            arb._request_reload("test")
+        self.assertEqual(arb._reload_times, [])
+        arb._load_candidate = lambda: arb.cfg.merge(heartbeat_interval=4, heartbeat_timeout=15)
+        arb._request_reload("test")
+        self.assertEqual(arb._max_snapshot_age, 12)
+        self.assertIn(1, arb._ack_deadline)
+
+    def test_broken_replacement_does_not_stop_the_serving_worker(self):
+        arb = self.arb
+        previous = arb.cfg
+        arb._load_candidate = lambda: previous.merge(threads=20)
+        arb._request_reload("test")
+        arb._tick()
+        probe = self.spawner.worker(2)
+        probe.send_boot_failed(code=int(ExitCode.CONFIG))
+        arb._tick()
+        self.spawner.crash(2, code=int(ExitCode.CONFIG))
+        arb._tick()
+        self.assertFalse(arb._stopping)
+        self.assertEqual(arb.cfg, previous)
+        self.assertEqual(arb.table.get(1).state, WorkerState.READY)
+        self.assertEqual(arb._reload_failures, {"roll": 1})
+        self.assertIsNone(arb._rollout)
+        self.assertEqual(arb._config_version_gauge, 1)
+
+    def test_config_exit_before_ready_is_fatal(self):
+        arb, spawner, _ = make_arbiter(make_config(workers=1))
+        self.addCleanup(arb._cleanup)
+        arb._fill_capacity()
+        spawner.crash(1, code=int(ExitCode.CONFIG))
+        arb._tick()
+        self.assertTrue(arb._stopping)
+        self.assertEqual(arb._exit_code, ExitCode.CONFIG)
+
+
 class CapacityTests(unittest.TestCase):
     def test_fills_to_configured_worker_count(self):
         arb, spawner, _ = make_arbiter(make_config(workers=3))
@@ -508,6 +593,29 @@ class ShutdownTests(unittest.TestCase):
         finally:
             arb._cleanup()
 
+    def test_interrupt_during_drain_escalates_and_flushes(self):
+        import signal
+        from unittest.mock import patch
+
+        arb, spawner, clock = self._arb_with_ready_workers(workers=1)
+        self.addCleanup(arb._cleanup)
+        spawner.auto_drain = False
+        arb._stopping = True
+        arb._stop_signals = 1
+        arb._hub.queue.append(signal.SIGINT)
+
+        def poll(timeout):
+            clock.advance(timeout)
+            arb._tick()
+
+        arb._poll_once = poll
+        with patch.object(arb, "_flush_channels", wraps=arb._flush_channels) as flush:
+            arb._shutdown()
+            self.assertGreater(flush.call_count, 1)
+        self.assertFalse(spawner.interrupted)
+        self.assertTrue(spawner.killed)
+        self.assertLess(clock.t - 1000, 1.0)
+
     def test_stubborn_worker_is_killed(self):
         cfg = make_config(workers=1, graceful_timeout=0.1, drain_grace=0.1)
         arb, spawner, clock = make_arbiter(cfg)
@@ -693,6 +801,21 @@ class WatchedFileTests(unittest.TestCase):
         arb._tick()  # detects the change and arms the debounce
         clock.advance(0.4)
         arb._tick()  # fires
+
+    def test_reload_rebuilds_and_can_disable_the_watcher(self):
+        arb, spawner, clock = self._arbiter()
+        self.addCleanup(arb._cleanup)
+        self._start(arb, spawner)
+        arb._load_candidate = lambda: arb.cfg.merge(
+            reload_dirs=(), reload_interval=2.0, reload_debounce=0.1
+        )
+        arb._request_reload("test")
+        self.assertEqual(arb._watcher._dirs, [])
+        self.assertEqual(arb._watcher._interval, 2)
+        self.assertEqual(arb._watcher._debounce, 0.1)
+        arb._load_candidate = lambda: arb.cfg.merge(reload_interval=0)
+        arb._request_reload("test")
+        self.assertIsNone(arb._watcher)
 
     def test_a_code_change_replaces_workers(self):
         """Nothing in the config changed, so only new processes can see it.

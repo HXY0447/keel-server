@@ -138,6 +138,7 @@ class OutputBridge:
         with self._cond:
             self._aborted = True
             self._cond.notify_all()
+        self._signal()
 
     @property
     def aborted(self) -> bool:

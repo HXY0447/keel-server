@@ -161,6 +161,8 @@ class InternalEndpoint:
             conn = _Conn(sock=sock, fd=fd, deadline=self._clock() + CONN_TIMEOUT)
             self._conns[fd] = conn
             self._selector.register(sock, selectors.EVENT_READ, ("conn", fd))
+        # A queued ninth connection would keep a level-triggered selector awake.
+        self._selector.unregister(self._listener)
 
     # ---- request path --------------------------------------------------
     def _fill(self, conn: _Conn) -> None:
@@ -275,7 +277,11 @@ class InternalEndpoint:
                 self._drop(conn)
 
     def _drop(self, conn: _Conn) -> None:
-        self._conns.pop(conn.fd, None)
+        was_full = len(self._conns) == MAX_CONNECTIONS
+        if self._conns.pop(conn.fd, None) is None:
+            return
+        if was_full and not self._closed:
+            self._selector.register(self._listener, selectors.EVENT_READ, ("listen", 0))
         try:
             self._selector.unregister(conn.sock)
         except (KeyError, ValueError):

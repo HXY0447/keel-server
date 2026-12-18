@@ -25,7 +25,7 @@ Wire format (JSON, short keys because this travels over a pipe on every scrape):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 __all__ = [
     "Family",
@@ -180,9 +180,3 @@ def _fmt(value: float) -> str:
 
 def _escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-
-
-def iter_series(snapshot: Snapshot) -> Iterable[tuple[str, tuple[str, ...]]]:
-    for family in snapshot.families.values():
-        for labels in family.samples:
-            yield family.meta.name, labels

@@ -474,23 +474,16 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await server.shutdown(timeout=5)
 
     async def test_frames_pipelined_with_the_handshake_are_not_lost(self):
-        """h11 hands the already-read bytes to the frame decoder.
+        from importlib.util import find_spec
 
-        RFC 6455 tells a client to wait for the 101, so this is a defensive
-        case - but h11 can serve it for free (``trailing_data``), and a server
-        that silently eats those bytes turns a lenient client into a bug
-        report. The httptools backend cannot: llhttp does not report how far it
-        got before pausing for the upgrade, so it drops the remainder (see
-        docs/ARCHITECTURE.md §15).
-        """
-        import os
+        for parser in ("h11", "httptools"):
+            if parser == "httptools" and find_spec(parser) is None:
+                continue
+            with self.subTest(parser=parser):
+                await self._check_early_frame(parser)
 
-        if os.environ.get("KEEL_TEST_PARSER"):
-            # tests/__init__ patches create_parser for the whole suite, so the
-            # per-server parser below would be ignored; this test is about the
-            # h11 advantage specifically.
-            self.skipTest("parser backend is forced by KEEL_TEST_PARSER")
-        server, port = await start_ws_server(echo_app, parser="h11")
+    async def _check_early_frame(self, parser):
+        server, port = await start_ws_server(echo_app, parser=parser)
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         try:
             writer.write(wsclient.handshake_request("/ws") + client_frame(OP_TEXT, b"early"))

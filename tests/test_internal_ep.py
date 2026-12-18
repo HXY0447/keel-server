@@ -109,6 +109,24 @@ class EndpointTests(unittest.TestCase):
         self.addCleanup(h.close)
         return h
 
+    def test_listener_pauses_at_capacity_until_a_slot_opens(self):
+        selector = self.enterContext(selectors.DefaultSelector())
+        endpoint = InternalEndpoint(
+            "127.0.0.1:0", FakeProvider(), selector=selector,
+            ready=lambda: (200, {}), health=lambda: {},
+        )
+        self.addCleanup(endpoint.close)
+        port = int(endpoint.address.rsplit(":", 1)[1])
+        for _ in range(MAX_CONNECTIONS + 1):
+            self.enterContext(socket.create_connection(("127.0.0.1", port), timeout=2))
+        endpoint._accept()
+        self.assertEqual(endpoint.connections, MAX_CONNECTIONS)
+        self.assertFalse(selector.select(0))
+        endpoint.tick(time.monotonic() + 10)
+        for key, mask in selector.select(1):
+            endpoint.on_event(key, mask)
+        self.assertEqual(endpoint.connections, 1)
+
     def test_metrics_renders_immediately_when_nothing_to_collect(self):
         provider = FakeProvider()
         h = self.harness(provider)

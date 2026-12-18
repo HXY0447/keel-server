@@ -7,8 +7,8 @@ is called once per tick and makes at most one decision.
 
 The invariant that makes reload safe is *capacity*, not sequence:
 
-* scale up first, and if a new worker cannot boot, abort **before** any old
-  worker is touched - old workers keep serving the whole time;
+* probe the replacement before retiring needed capacity. A shrinking pool
+  may retire surplus workers first to respect the surge limit;
 * never let ``ready`` drop below ``min_healthy``; if the next drain would do
   that, spawn another worker instead;
 * at most ``max_draining`` old workers leave at once, so the remaining capacity
@@ -17,8 +17,8 @@ The invariant that makes reload safe is *capacity*, not sequence:
   is the cheapest to lose.
 
 The first two rules also give a free "preflight": the first new worker is the
-probe. If it fails to import or fails to start (exit 3/4), the rollout aborts
-with every old worker still in rotation - the failure never reaches traffic.
+probe. If it fails to import or fails to start (a boot error), the rollout aborts
+without retiring any of the required old capacity.
 """
 
 from __future__ import annotations
@@ -59,14 +59,16 @@ class Rollout:
     surge: int = 1
     #: How many old workers may drain simultaneously.
     max_draining: int = 1
-    #: Handle spawned by the previous ``SPAWN`` decision, if any.
-    pending_wid: int | None = None
     state: RolloutState = RolloutState.SCALE_UP
     spawned: int = 0
     drained: int = 0
     started_at: float = 0.0
     #: Why we gave up, for the log line.
     abort_reason: str = ""
+
+    #: Track time without a change in the worker set or health.
+    last_progress: float | None = None
+    last_state: tuple = ()
 
     # ---- queries -------------------------------------------------------
     def is_new(self, handle) -> bool:
@@ -78,7 +80,9 @@ class Rollout:
         return old, new
 
     # ---- the decision --------------------------------------------------
-    def step(self, *, live, now: float, boot_timeout: float) -> tuple[Step, object | None]:
+    def step(
+        self, *, live, now: float, boot_timeout: float, stall_timeout: float | None = None
+    ) -> tuple[Step, object | None]:
         """Return the single next action. ``live`` is the current worker list."""
         if self.state in (RolloutState.DONE, RolloutState.ABORTED):
             return Step.FINISHED, None
@@ -115,35 +119,40 @@ class Rollout:
             )
             return Step.FAILED, None
 
-        self.pending_wid = None
+        # A rolling change can take many boot intervals, but an unchanged
+        # worker set must not own capacity forever.
+        snapshot = tuple(sorted((h.wid, h.state) for h in live))
+        if self.last_progress is None or self.last_state != snapshot:
+            self.last_progress = now
+            self.last_state = snapshot
+        elif now - self.last_progress > (stall_timeout or boot_timeout):
+            self.abort_reason = "no progress during rolling replacement"
+            self.state = RolloutState.ABORTED
+            return Step.FAILED, None
 
-        # Phase A: enough new capacity before anything is retired.
+        full = len(live) >= self.target + self.surge
+        grow = Step.WAIT if full or len(new) >= self.target else Step.SPAWN
+
+        # Probe with one ready replacement. When shrinking a full pool,
+        # first retire only surplus capacity to make room for that probe.
         if self.state is RolloutState.SCALE_UP:
-            wanted = min(self.target, max(1, self.min_healthy))
-            if len(new_ready) >= wanted:
+            if new_ready:
                 self.state = RolloutState.DRAIN_OLD
-            elif len(live) >= self.target + self.surge:
-                # The surge budget is about *live* workers, not just new ones:
-                # two old plus two new already exceeds target + surge.
-                return Step.WAIT, None
-            else:
-                return Step.SPAWN, None
+            elif new:
+                return Step.WAIT, None  # one probe at a time
+            elif not full or len(old_ready) <= self.target:
+                return grow, None
 
-        # Phase B: retire the old, oldest first, capacity permitting.
-        if self.state is RolloutState.DRAIN_OLD:
+        if self.state in (RolloutState.SCALE_UP, RolloutState.DRAIN_OLD):
             if not old:
                 self.state = RolloutState.TRIM
             else:
-                if not new_ready:
-                    # Nothing to replace it with: dropping this one would take
-                    # capacity to zero.
-                    return Step.SPAWN, None
-                keep = (len(new_ready) + len(old_ready)) - 1
-                if keep < self.min_healthy:
-                    # Dropping this one would go under the floor; grow instead.
-                    return Step.SPAWN, None
                 if len(draining) >= self.max_draining:
                     return Step.WAIT, None
+                if self.state is RolloutState.DRAIN_OLD and not new_ready:
+                    return grow, None
+                if len(new_ready) + len(old_ready) <= self.min_healthy:
+                    return grow, None
                 victim = min(
                     (h for h in old if h.state in (WorkerState.READY, WorkerState.BOOTING)),
                     key=lambda h: (h.spawned_at, h.wid),
@@ -161,7 +170,7 @@ class Rollout:
                 return Step.DRAIN, victim
             if len(new) < self.target:
                 return Step.SPAWN, None
-            if len(new_ready) >= self.target and not old:
+            if len(new_ready) == len(new) == self.target and not old:
                 self.state = RolloutState.DONE
                 return Step.FINISHED, None
             return Step.WAIT, None

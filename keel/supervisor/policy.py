@@ -143,7 +143,9 @@ class RestartAction(enum.Enum):
 
 
 #: Exits that mean "the code cannot start", not "the worker crashed".
-BOOT_FAILURES = frozenset({int(ExitCode.WORKER_BOOT), int(ExitCode.APP_LOAD)})
+BOOT_FAILURES = frozenset(
+    {ExitCode.CONFIG, ExitCode.BIND, ExitCode.WORKER_BOOT, ExitCode.APP_LOAD}
+)
 
 #: Planned recycling: restart immediately, no backoff.
 PLANNED_EXITS = frozenset({int(ExitCode.OK), int(ExitCode.MAX_REQUESTS)})

@@ -87,6 +87,10 @@ class DrainCommandTests(unittest.TestCase):
                 await harness.send(Message.CONFIG, {"version": 2, "config": bad.to_dict()})
                 self.assertFalse(harness.task.done())
                 self.assertFalse(harness.runtime.server.config.access_log)
+                frames, _ = harness.hb_master.recv()
+                ack = next(f.json() for f in frames if f.kind == Message.CONFIG_ACK)
+                self.assertEqual(ack["version"], 2)
+                self.assertTrue(ack["error"])
                 await harness.send(Message.DRAIN, {"reason": "shutdown"})
                 self.assertTrue(harness.runtime._stop.is_set())
             finally:
@@ -94,6 +98,25 @@ class DrainCommandTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             asyncio.run(scenario(folder))
+
+    def test_shorter_heartbeat_interval_wakes_sleeping_worker(self):
+        async def scenario():
+            cfg = config(heartbeat_interval=60, access_log=False)
+            harness = Harness(asyncio.get_running_loop(), cfg)
+            task = asyncio.create_task(harness.runtime._heartbeat_loop())
+            try:
+                await asyncio.sleep(0)
+                fresh = cfg.merge(heartbeat_interval=0.1)
+                await harness.send(Message.CONFIG, {"version": 2, "config": fresh.to_dict()})
+                await asyncio.sleep(0.25)
+                frames, _ = harness.hb_master.recv()
+                self.assertGreaterEqual(sum(f.kind == Message.HEARTBEAT for f in frames), 2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await harness.close()
+
+        asyncio.run(scenario())
 
     def test_drain_sets_stop_and_honours_the_deadline(self):
         async def scenario():

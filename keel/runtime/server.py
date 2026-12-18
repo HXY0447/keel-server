@@ -422,14 +422,17 @@ class Server:
         """One place that knows how an access log is configured."""
         if not config.access_log:
             return None
-        return AccessLogger(
-            path=config.access_log_file or None,
-            max_bytes=config.access_log_max_bytes,
-            backups=config.access_log_backups,
-            worker=self._worker_label,
-            sample_rate=config.access_log_sample_rate,
-            on_drop=self._note_access_drop,
-        )
+        try:
+            return AccessLogger(
+                path=config.access_log_file or None,
+                max_bytes=config.access_log_max_bytes,
+                backups=config.access_log_backups,
+                worker=self._worker_label,
+                sample_rate=config.access_log_sample_rate,
+                on_drop=self._note_access_drop,
+            )
+        except OSError as exc:
+            raise ConfigError(f"cannot open access log {config.access_log_file}: {exc}") from exc
 
     def reload_certificates(self) -> None:
         """Re-read the certificate files (rotation without a config change)."""
@@ -608,6 +611,12 @@ class Server:
                 )
             self.access.set_sample_rate(fresh.access_log_sample_rate)
         self.config = fresh
+        # A parser may already own part of a pipelined request. Retire it
+        # at the response boundary instead of discarding its buffered input.
+        limits = ("max_request_line", "max_header_size", "max_header_count", "max_body_size")
+        if any(getattr(old, key) != getattr(fresh, key) for key in limits):
+            for connection in list(self._connections):
+                connection.retire_parser()
         if old.log_level != fresh.log_level:
             from keel.log import setup_logging
 

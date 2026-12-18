@@ -172,6 +172,16 @@ class TlsBundle:
     # ---- hot reload ----------------------------------------------------
     def reload_certificates(self, config) -> None:
         """Swap the certificate for the next handshake, leaving live sockets be."""
+        # OpenSSL can install a new certificate before discovering that
+        # its key does not match. Check all pairs away from the live context
+        # first, especially when a renewer updates the two files separately.
+        pairs = [(config.tls_certfile, config.tls_keyfile)]
+        pairs.extend((entry["certfile"], entry["keyfile"]) for entry in config.tls_sni)
+        try:
+            for cert, key in pairs:
+                ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"cannot reload TLS certificate {cert}: {exc}") from exc
         self.context.load_cert_chain(certfile=config.tls_certfile, keyfile=config.tls_keyfile)
         self.certfile = config.tls_certfile
         self.keyfile = config.tls_keyfile

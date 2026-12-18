@@ -382,8 +382,7 @@ class WebSocketSession:
 
         trailing = parser.take_trailing()
         if trailing:
-            # A client that sent frames before reading the 101 - legal to send,
-            # just unusual - must not lose them.
+            # Preserve early frames coalesced with the HTTP handshake.
             self.feed(trailing)
         if self._pending:
             buffered = bytes(self._pending)

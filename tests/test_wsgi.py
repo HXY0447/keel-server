@@ -158,6 +158,53 @@ class EnvironTests(unittest.IsolatedAsyncioTestCase):
 # request body
 # ----------------------------------------------------------------------------
 class RequestBodyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_body_timeout_and_limit_return_a_single_http_error(self):
+        def app(environ, start_response):
+            environ["wsgi.input"].read()
+            start_response("200 OK", [])
+            return [b"unexpected"]
+
+        server, port = await start_wsgi(app, body_timeout=0.1, max_body_size=4)
+        self.addAsyncCleanup(server.shutdown, timeout=5)
+        for body, status in (
+            (b"Content-Length: 4\r\n\r\na", 408),
+            (b"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", 413),
+        ):
+            head, headers, _ = await call(port, b"POST / HTTP/1.1\r\nHost: x\r\n" + body)
+            self.assertTrue(head.startswith(f"HTTP/1.1 {status} ".encode()), head)
+            self.assertEqual(headers[b"connection"], b"close")
+        self.assertEqual(server.metrics.snapshot()["keel_http_errors_total"],
+                         {("408", "body"): 1, ("413", "body"): 1})
+
+    async def test_wsgi_stream_timeout_aborts_a_partial_response(self):
+        from tests.support import open_connection, pump
+
+        release = threading.Event()
+
+        def app(environ, start_response):
+            start_response("200 OK", [])
+            yield b"first"
+            release.wait(3)
+            yield b"last"
+
+        proto, transport = await open_connection(app, request_timeout=0.2)
+        await proto.server.adapter.startup()
+        try:
+            await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n" * 2)
+            self.assertTrue(transport.aborted)
+            self.assertIn("first", transport.text)
+            self.assertEqual(transport.text.count("HTTP/1.1"), 1)
+        finally:
+            release.set()
+            await proto.server.adapter.shutdown()
+
+    async def test_reloaded_drain_budget_reaches_the_wsgi_adapter(self):
+        server, port = await start_wsgi(simple_app(), max_drain_bytes=100)
+        self.addAsyncCleanup(server.shutdown, timeout=5)
+        server.apply_config(server.config.merge(max_drain_bytes=1))
+        _, headers, _ = await call(port, b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi")
+        self.assertEqual(headers[b"connection"], b"close")
+
     async def test_read_by_size_and_to_eof(self):
         def app(environ, start_response):
             stream = environ["wsgi.input"]
@@ -671,6 +718,23 @@ class AbandonmentTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AdapterUnitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_running_task_releases_its_slot_after_shutdown(self):
+        pool = BoundedExecutor(1, 0)
+        started = threading.Event()
+        release = threading.Event()
+
+        def work():
+            started.set()
+            return release.wait(3)
+
+        future = pool.submit(work)
+        try:
+            self.assertTrue(started.wait(2))
+            pool.shutdown(wait=False)
+        finally:
+            release.set()
+        self.assertTrue(future.result(timeout=2))
+
     async def test_bounded_executor_rejects_beyond_capacity(self):
         pool = BoundedExecutor(1, 1, name="test")
         gate = threading.Event()

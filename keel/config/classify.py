@@ -45,7 +45,6 @@ IMMUT = "immut"
 #: Master-local knobs. Applied between two ticks.
 _MASTER = frozenset(
     {
-        "heartbeat_interval",
         "heartbeat_timeout",
         "boot_timeout",
         "probe_grace",
@@ -56,7 +55,6 @@ _MASTER = frozenset(
         "flap_threshold",
         "master_tick",
         "graceful_timeout",
-        "drain_idle_grace",
         "backlog",
         # Scaling up or down is a master decision; the mechanism is a rollout
         # (see ``needs_rollout``), not a worker restart of its own.
@@ -79,6 +77,8 @@ _MASTER = frozenset(
 #: Worker-local knobs, applied in place by the running process.
 _WORKER = frozenset(
     {
+        "heartbeat_interval",
+        "drain_idle_grace",
         "log_level",
         "access_log",
         "access_log_sample_rate",
@@ -238,7 +238,11 @@ def diff(old, new) -> ChangeSet:
         if name == "workers":
             worker_count = (int(before), int(after))
             continue
-        buckets[class_of(name)][name] = (before, after)
+        # Changing the chain in place is safe only when TLS remains enabled.
+        kind = class_of(name)
+        if name in ("tls_certfile", "tls_keyfile") and bool(before) != bool(after):
+            kind = ROLL
+        buckets[kind][name] = (before, after)
     return ChangeSet(
         hot_m=buckets[HOT_M],
         hot_w=buckets[HOT_W],

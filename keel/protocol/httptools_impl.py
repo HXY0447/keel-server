@@ -106,6 +106,7 @@ class HttptoolsParser(HTTPParser):
         self._errored = False
         self._eof = False
         self._upgraded = False
+        self._trailing = b""
         #: (ParseError, clear_queued_events) raised from inside a callback.
         self._pending_error: ParseError | None = None
         self._clear_on_fail = True
@@ -128,10 +129,12 @@ class HttptoolsParser(HTTPParser):
             return
         try:
             self._parser.feed_data(data)
-        except HttpParserUpgrade:
-            # The request asked to switch protocols. The message itself was
-            # already delivered; anything after it is not ours to parse.
+        except HttpParserUpgrade as upgrade:
+            # httptools supplies the offset into this feed, even for a
+            # handshake split across multiple feeds.
             self._upgraded = True
+            if upgrade.args and isinstance(upgrade.args[0], int):
+                self._trailing = bytes(data[upgrade.args[0]:])
         except HttpParserCallbackError as exc:
             if self._pending_error is not None:
                 error, clear = self._pending_error, self._clear_on_fail
@@ -284,12 +287,8 @@ class HttptoolsParser(HTTPParser):
         self._events.clear()
 
     def take_trailing(self) -> bytes:
-        # llhttp does not report how many bytes it consumed before pausing, so
-        # anything that arrived in the same segment as the handshake is
-        # unrecoverable here. Clients must wait for the 101 before sending
-        # frames (RFC 6455 §4.1), which makes that window practically empty; the
-        # h11 backend does not have the limitation at all.
-        return b""
+        data, self._trailing = self._trailing, b""
+        return data
 
     # ---- internals -----------------------------------------------------
     def _raise(self, error: ParseError, *, clear: bool = True) -> None:

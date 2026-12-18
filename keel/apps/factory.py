@@ -25,11 +25,11 @@ def build_adapter(
     interface = resolve_interface(app, config.interface)
     if interface == "wsgi":
         adapter = WSGIAdapter(app, config, metrics, recycle=recycle)
-        return adapter, None
-    adapter = ASGIAdapter(app)
-    lifespan = (
-        LifespanManager(app, config.lifespan_timeout) if config.lifespan else None
-    )
+    else:
+        adapter = ASGIAdapter(app)
+    lifespan = None
+    if config.lifespan and adapter.supports_lifespan():
+        lifespan = LifespanManager(app, config.lifespan_timeout)
     return adapter, lifespan
 
 

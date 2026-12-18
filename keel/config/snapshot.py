@@ -12,6 +12,7 @@ import os
 import dataclasses
 import hashlib
 import json
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -196,11 +197,52 @@ class Config:
 
     # ------------------------------------------------------------------
     def __post_init__(self) -> None:
-        # A frozen dataclass cannot be mutated in place, but normalising here
-        # keeps the invariant "apps is a tuple" for every construction path
-        # (TOML loads a list; dataclasses.replace re-runs __init__).
-        if isinstance(self.apps, list):
-            object.__setattr__(self, "apps", tuple(self.apps))
+        # TOML and JSON deliver lists. Normalize them for stable snapshot
+        # comparisons across config files, environment variables and IPC.
+        for name in ("apps", "tls_sni", "tls_alpn", "reload_dirs"):
+            value = getattr(self, name)
+            if isinstance(value, list):
+                object.__setattr__(self, name, tuple(value))
+
+    def _validate_fields(self) -> None:
+        """Check input types before comparing values or passing them to the OS."""
+        from keel.errors import ConfigValidationError
+
+        for f in dataclasses.fields(self):
+            if f.name in {"config_path", "overrides"}:
+                continue
+            value = getattr(self, f.name)
+            default = f.default
+            if value is None and (default is None or f.name == "request_timeout"):
+                continue
+            if default is None:
+                default = "" if f.name == "uds" else 0
+            if isinstance(default, float):
+                if type(value) not in (int, float) or not abs(value) <= sys.float_info.max:
+                    raise ConfigValidationError(f"{f.name} must be a finite number")
+            elif type(value) is not type(default):  # bool is not an integer setting
+                raise ConfigValidationError(f"{f.name} must be a {type(default).__name__}")
+        for name in (
+            "graceful_timeout", "drain_grace", "probe_grace", "drain_idle_grace",
+            "reload_debounce", "reload_cooldown", "max_drain_bytes", "heartbeat_timeout",
+            "max_body_size", "fd",
+        ):
+            value = getattr(self, name)
+            if value is not None and value < 0:
+                raise ConfigValidationError(f"{name} must be >= 0")
+        for name in (
+            "backlog", "max_request_line", "max_header_size", "lifespan_timeout",
+            "flap_window", "reload_throttle_window",
+        ):
+            if getattr(self, name) <= 0:
+                raise ConfigValidationError(f"{name} must be > 0")
+        if self.log_level.lower() not in {"critical", "error", "warning", "info", "debug", "trace"}:
+            raise ConfigValidationError(f"unknown log level: {self.log_level}")
+        for directory in self.reload_dirs:
+            if not isinstance(directory, str) or not os.path.isdir(directory):
+                raise ConfigValidationError(f"reload_dirs: invalid directory {directory!r}")
+        if not all(isinstance(p, str) for p in self.tls_alpn):
+            raise ConfigValidationError("tls_alpn must contain strings")
 
     def _validate_tls(self) -> None:
         from keel.errors import ConfigValidationError
@@ -231,12 +273,21 @@ class Config:
             raise ConfigValidationError(
                 "tls_client_auth requires tls_client_ca (the CA to verify against)"
             )
+        hosts = set()
         for entry in self.tls_sni:
+            if not isinstance(entry, dict):
+                raise ConfigValidationError("tls_sni entries must be tables")
             missing = {"host", "certfile", "keyfile"} - set(entry)
             if missing:
                 raise ConfigValidationError(
                     f"tls_sni entries need {sorted(missing)}: {entry!r}"
                 )
+            if not all(isinstance(entry[k], str) and entry[k] for k in ("host", "certfile", "keyfile")):
+                raise ConfigValidationError("tls_sni requires non-empty host, certfile and keyfile strings")
+            host = entry["host"].lower()
+            if host in hosts:
+                raise ConfigValidationError(f"duplicate tls_sni hostname: {host}")
+            hosts.add(host)
             for key in ("certfile", "keyfile"):
                 if not os.path.isfile(str(entry[key])):
                     raise ConfigValidationError(
@@ -295,6 +346,7 @@ class Config:
     def validate(self) -> None:
         from keel.errors import ConfigValidationError
 
+        self._validate_fields()
         if not (0 <= self.port <= 65535):
             raise ConfigValidationError(f"port out of range: {self.port}")
         if self.workers < 1:

@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import tomllib
 from pathlib import Path
 from typing import Any, Mapping
 
 from keel.config.snapshot import Config
-from keel.errors import ConfigParseError
+from keel.errors import ConfigParseError, ConfigValidationError
+from keel.log import get_logger
+
+log = get_logger("config.loader")
 
 ENV_PREFIX = "KEEL_"
 
-_FIELDS = {f.name: f for f in dataclasses.fields(Config)}
-_BOOL_FIELDS = {
-    name for name, f in _FIELDS.items() if f.type in ("bool", bool)
+_FIELDS = {
+    f.name: f for f in dataclasses.fields(Config)
+    if f.name not in {"config_path", "overrides"}
 }
 
 
@@ -30,7 +34,9 @@ def load_file(path: str | Path) -> dict[str, Any]:
         raw = tomllib.loads(p.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise ConfigParseError(f"config file not found: {p}") from exc
-    except tomllib.TOMLDecodeError as exc:
+    except OSError as exc:
+        raise ConfigParseError(f"cannot read config file {p}: {exc}") from exc
+    except (UnicodeError, tomllib.TOMLDecodeError) as exc:
         raise ConfigParseError(f"invalid TOML in {p}: {exc}") from exc
     if "keel" in raw and isinstance(raw["keel"], dict):
         raw = raw["keel"]
@@ -41,15 +47,14 @@ def load_file(path: str | Path) -> dict[str, Any]:
         out["metrics_enabled"] = raw["metrics"]
     for key, value in raw.items():
         name = key.replace("-", "_")
-        if name == "apps":
-            # ``[[apps]]`` is the only nested structure the loader accepts; it is
-            # validated (not interpreted) by Config.validate().
-            if not isinstance(value, list):
-                raise ConfigParseError("'apps' must be an array of tables")
-            out["apps"] = value
+        if name == "metrics" and isinstance(value, bool):
             continue
-        if name in _FIELDS:
-            out[name] = value
+        if name not in _FIELDS:
+            log.warning("ignoring unknown configuration key %r in %s", key, p)
+            continue
+        if name == "apps" and not isinstance(value, list):
+            raise ConfigParseError("'apps' must be an array of tables")
+        out[name] = value
     return out
 
 
@@ -61,26 +66,30 @@ def load_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
             continue
         name = key[len(ENV_PREFIX) :].lower()
         if name not in _FIELDS:
+            log.warning("ignoring unknown environment variable %s", key)
             continue
-        out[name] = _coerce(name, value)
+        try:
+            out[name] = _coerce(name, value)
+        except (ValueError, OverflowError) as exc:
+            raise ConfigValidationError(f"invalid {key}: {exc}") from exc
     return out
 
 
 def _coerce(name: str, value: str) -> Any:
-    if name in _BOOL_FIELDS:
-        return value.strip().lower() in {"1", "true", "yes", "on"}
     default = _FIELDS[name].default
-    if default is None:
-        try:
-            return int(value)
-        except ValueError:
-            try:
-                return float(value)
-            except ValueError:
-                return value
+    if isinstance(default, tuple):
+        if name in {"reload_dirs", "tls_alpn"} and not value.lstrip().startswith("["):
+            return tuple(item.strip() for item in value.split(",") if item.strip())
+        items = json.loads(value)
+        if not isinstance(items, list):
+            raise ValueError("expected a JSON array")
+        return tuple(items)
     if isinstance(default, bool):
-        return value.strip().lower() in {"1", "true", "yes", "on"}
-    if isinstance(default, int):
+        text = value.strip().lower()
+        if text not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+            raise ValueError("expected a boolean")
+        return text in {"1", "true", "yes", "on"}
+    if isinstance(default, int) or name in {"fd", "max_body_size"}:
         return int(value)
     if isinstance(default, float):
         return float(value)
@@ -96,7 +105,6 @@ def build(config_path: str | Path | None = None, **overrides: Any) -> Config:
         merged.update(load_file(path))
     merged.update(load_env())
     merged.update({k: v for k, v in overrides.items() if v is not None})
-    merged.pop("config_path", None)
     cfg = Config(config_path=path, overrides=dict(overrides), **merged)
     cfg.validate()
     return cfg

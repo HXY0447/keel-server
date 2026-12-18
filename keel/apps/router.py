@@ -52,15 +52,19 @@ class AppSpec:
         interface = str(raw.get("interface", "auto"))
         if interface not in ("auto", "asgi", "wsgi"):
             raise ConfigError(f"apps[{index}]: unknown interface {interface!r}")
-        hosts = raw.get("hosts") or ()
+        hosts = raw.get("hosts", ())
         if isinstance(hosts, str):
             hosts = (hosts,)
+        if not isinstance(hosts, (tuple, list)) or not all(isinstance(h, str) for h in hosts):
+            raise ConfigError(f"apps[{index}]: hosts must contain strings")
+        if not isinstance(raw.get("optional", False), bool):
+            raise ConfigError(f"apps[{index}]: optional must be a boolean")
         return cls(
             name=str(raw.get("name") or f"app{index}"),
             module=module,
             interface=interface,
             mount=normalise_mount(str(raw.get("mount", "/"))),
-            hosts=tuple(str(h).lower() for h in hosts),
+            hosts=tuple(_hostname(h) for h in hosts),
             optional=bool(raw.get("optional", False)),
         )
 
@@ -103,7 +107,7 @@ class Router:
         return [m.adapter for m in self._ordered]
 
     def match(self, host: str | None, path: str) -> Mount | None:
-        hostname = (host or "").split(":", 1)[0].lower()
+        hostname = _hostname(host or "")
         host_hit: Mount | None = None
         wildcard: Mount | None = None
         for mount in self._sorted:
@@ -201,6 +205,14 @@ def strip_mount(path: str, script_name: str) -> str:
         return path
     rest = path[len(script_name) :]
     return rest or "/"
+
+
+def _hostname(authority: str) -> str:
+    if authority.startswith("["):
+        return authority[1:].partition("]")[0].lower()
+    if authority.count(":") == 1:
+        authority = authority.partition(":")[0]
+    return authority.lower()
 
 
 def _prefix_ok(path: str, prefix: str) -> bool:

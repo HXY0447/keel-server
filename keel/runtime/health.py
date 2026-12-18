@@ -16,6 +16,7 @@ invisible stalls it exists to expose.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 
 __all__ = ["LoopLagMonitor", "rss_kb"]
@@ -76,7 +77,7 @@ def rss_kb() -> int:
             with open("/proc/self/statm", "rb") as fh:
                 fields = fh.read().split()
             pages = int(fields[1])
-            return pages * (4096 // 1024)
+            return pages * os.sysconf("SC_PAGE_SIZE") // 1024
         except (OSError, IndexError, ValueError):  # pragma: no cover
             return 0
     if sys.platform == "darwin":

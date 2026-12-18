@@ -97,6 +97,9 @@ def worker_main(
         )
     except KeyboardInterrupt:  # pragma: no cover - interactive
         return int(ExitCode.OK)
+    except KeelError as exc:
+        log.error("worker configuration failed: %s", exc)
+        return int(exc.exit_code)
     except BaseException:
         log.exception("worker terminated by an unhandled error")
         return int(ExitCode.FATAL)
@@ -146,21 +149,20 @@ async def _serve(spec, cfg: Config, app_obj: Any, listener, ctl_sock, hb_sock) -
         "python": sys.version.split()[0],
     })
 
-    if app_obj is None and spec.app is not None:
-        try:
+    try:
+        if app_obj is None and spec.app is not None:
             app_obj = import_app(spec.app, interface=cfg.interface)
-        except KeelError as exc:
-            log.error("cannot load application: %s", exc)
-            _send(hb, Message.BOOT_FAILED, {
-                "wid": spec.wid,
-                "pid": os.getpid(),
-                "error": str(exc),
-                "exit_code": int(exc.exit_code),
-            })
-            hb.flush()
-            return int(exc.exit_code)
-
-    runtime = WorkerRuntime(spec, cfg, app_obj, listener, ctl, hb, loop)
+        runtime = WorkerRuntime(spec, cfg, app_obj, listener, ctl, hb, loop)
+    except KeelError as exc:
+        log.error("cannot start worker: %s", exc)
+        _send(hb, Message.BOOT_FAILED, {
+            "wid": spec.wid,
+            "pid": os.getpid(),
+            "error": str(exc),
+            "exit_code": int(exc.exit_code),
+        })
+        hb.flush()
+        return int(exc.exit_code)
     return await runtime.run()
 
 
@@ -180,6 +182,7 @@ class WorkerRuntime:
         self._stop = asyncio.Event()
         self._stop_reason = ""
         self._state = HeartbeatState.BOOTING
+        self._heartbeat_changed = asyncio.Event()
         self._seq = 0
         self._tasks: list[asyncio.Task] = []
         self._drain_deadline: float | None = None
@@ -400,21 +403,24 @@ class WorkerRuntime:
         payload = _safe_json(frame)
         raw = payload.get("config")
         version = payload.get("version")
-        if not isinstance(raw, dict):  # pragma: no cover - defensive
-            return
+        ack = {"version": version, "pid": os.getpid()}
         try:
             fresh = Config(**raw)
             fresh.validate()
+            if (payload.get("reload_tls")
+                    and fresh.tls_certfile == self.cfg.tls_certfile
+                    and fresh.tls_keyfile == self.cfg.tls_keyfile):
+                self.server.reload_certificates()
             self.server.apply_config(fresh)
         except Exception as exc:
             log.error("cannot apply worker configuration v%s: %s", version, exc)
-            return
-        self.cfg = fresh
+            ack["error"] = str(exc)[:512]
+        else:
+            if self.cfg.heartbeat_interval != fresh.heartbeat_interval:
+                self._heartbeat_changed.set()
+            self.cfg = fresh
         try:
-            self.hb.send_json(
-                Message.CONFIG_ACK,
-                {"version": version, "pid": os.getpid()},
-            )
+            self.hb.send_json(Message.CONFIG_ACK, ack)
         except Exception as exc:  # pragma: no cover - channel gone
             log.debug("cannot acknowledge the configuration update: %s", exc)
 
@@ -467,14 +473,15 @@ class WorkerRuntime:
 
     # ---- heartbeat -----------------------------------------------------
     async def _heartbeat_loop(self) -> None:
-        interval = self.cfg.heartbeat_interval
-        expected = self.loop.time() + interval
         while True:
-            await asyncio.sleep(max(0.0, expected - self.loop.time()))
-            now = self.loop.time()
-            # Re-arm from "now" so a stall does not produce a burst of
-            # catch-up heartbeats that would look like a protocol flood.
-            expected = now + interval
+            # Wake immediately when a shorter interval takes effect, even
+            # if the previous interval would keep us asleep for many seconds.
+            try:
+                async with asyncio.timeout(self.cfg.heartbeat_interval):
+                    await self._heartbeat_changed.wait()
+            except TimeoutError:
+                pass
+            self._heartbeat_changed.clear()
             self._send_heartbeat()
 
     def _send_heartbeat(self) -> None:

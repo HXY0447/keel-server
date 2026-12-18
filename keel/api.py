@@ -67,6 +67,8 @@ def run(
         threads=threads,
         **overrides,
     )
+    if app is not None and cfg.apps:
+        raise ConfigError("pass either an application reference or [[apps]], not both")
     if app is None and not cfg.apps:
         raise ConfigError(
             "an application reference is required "
