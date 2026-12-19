@@ -58,7 +58,7 @@ Use `keel init <filename>` to generate an example configuration file, in case yo
 | Worker EventLoop | Use asyncio by default and switch to uvloop on Linux if installed. Can be explicitly specified via --loop. |
 | HTTP Parser | Use h11 by default (will be automatically installed) and switch to httptools if installed. Can be explicitly specified via --parser.  |
 | Reloading | Three triggers that cause the server reload: SIGHUP signal, config file change, code change under `reload_dirs`. TLS certificate and key files will be reloaded, too. |
-| Supervision | The Master periodically checks and restarts stuck Workers, waits for Workers to finish processing all connections during graceful shutdown, and supports Hot-M (for configurations such as log_level and limitations) and rolling replacement (for configurations such as HTTP parsers and TLS). | 
+| Supervision | The Master periodically checks and restarts stuck Workers, waits for Workers to finish processing all connections during graceful shutdown, and supports rolling replacement. Different configuration changes use different update strategies, like HOT-M, HOT-W, Replacement. | 
 | Limitations | You can explicitly set the following limitations: `max_connections`, `max_inflight`, `wsgi_queue_limit`, `header_timeout`, `body_timeout`, `send_timeout`, `request_timeout`, `max_request_line`, `max_header_size`, `max_header_count`, etc.
 | Logging | Control info will be written into stdout, and access info (one JSON object per request) will be written into the access log. Use `access_log_sample_rate` to configure sampling (4xx/5xx requests will always be recorded). Log rotation is supported. Use SIGUSR1 to explicitly trigger. |
 
