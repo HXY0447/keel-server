@@ -55,7 +55,14 @@ class LifespanManager:
         log.debug("lifespan startup complete")
 
     async def shutdown(self) -> None:
-        if not self.supported or self._task is None:
+        if self._task is None:
+            return
+        if not self.supported:
+            # Failed or timed out startup has no shutdown handshake. The
+            # application may still be waiting for input in its lifespan task.
+            if not self._task.done():
+                self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
             return
         assert self._recv is not None
         try:

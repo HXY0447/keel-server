@@ -11,10 +11,13 @@ import asyncio
 import json
 import unittest
 
+from unittest.mock import AsyncMock
+
+from keel.apps.lifespan import LifespanManager
 from keel.apps.router import AppSpec, Mount, Router, build_router, strip_mount
 from keel.config.loader import build as build_config, load_file
 from keel.config.snapshot import Config
-from keel.errors import ConfigError
+from keel.errors import AppStartupError, ConfigError
 from keel.runtime.server import Server
 from tests import fake_apps
 
@@ -230,6 +233,35 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(body.startswith(b"wsgi"), body)
         finally:
             await server.shutdown(timeout=5)
+
+    async def test_failed_optional_mount_is_closed_and_falls_back_to_root(self):
+        root = Mount(AppSpec("root", "app"), AsyncMock())
+        failed = Mount(AppSpec("api", "app", optional=True), AsyncMock(), script_name="/api")
+        failed.adapter.startup.side_effect = RuntimeError("unavailable")
+        router = Router([root, failed])
+        await router.startup()
+        self.assertIs(router.match("host", "/api/users"), root)
+        self.assertEqual(router.mounts, [root])
+        await router.shutdown()
+        failed.adapter.shutdown.assert_awaited_once()
+        root.adapter.shutdown.assert_awaited_once()
+
+    async def test_failed_required_lifespan_rolls_back_current_adapter_too(self):
+        async def app(scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.failed"})
+            await receive()
+
+        root = Mount(AppSpec("root", "app"), AsyncMock())
+        failed = Mount(AppSpec("api", "app"), AsyncMock(), LifespanManager(app))
+        router = Router([root, failed])
+        with self.assertRaises(AppStartupError):
+            await router.startup()
+        self.assertTrue(failed.lifespan._task.done())
+        self.assertIsNone(router.match("host", "/"))
+        await router.shutdown()
+        failed.adapter.shutdown.assert_awaited_once()
+        root.adapter.shutdown.assert_awaited_once()
 
     async def test_optional_app_failure_does_not_break_the_boot(self):
         server, port = await _start(

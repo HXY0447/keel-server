@@ -83,18 +83,20 @@ class Mount:
 class Router:
     """Host + longest-prefix matcher over a fixed set of applications."""
 
-    __slots__ = ("_ordered", "_sorted", "_any_hosts")
+    __slots__ = ("_ordered", "_sorted")
 
     def __init__(self, mounts: list[Mount]) -> None:
         if not mounts:
             raise ConfigError("the router needs at least one application")
+        self._set_mounts(mounts)
+
+    def _set_mounts(self, mounts: list[Mount]) -> None:
         # Configuration order drives startup/shutdown; match order is by
         # descending prefix length so the first hit is the most specific.
         self._ordered = list(mounts)
         self._sorted = sorted(
             mounts, key=lambda m: (-len(m.script_name), m.spec.name)
         )
-        self._any_hosts = any(m.spec.hosts for m in mounts)
 
     def __len__(self) -> int:
         return len(self._ordered)
@@ -129,16 +131,20 @@ class Router:
                 if mount.lifespan is not None:
                     await mount.lifespan.startup()
             except Exception as exc:
+                # The adapter may already own resources when lifespan fails.
+                await self._shutdown_reverse([mount])
                 if not mount.spec.optional:
                     # Roll back what did start, so a failed boot does not leave
                     # half a process running.
                     await self._shutdown_reverse(started)
+                    self._set_mounts([])
                     raise
                 log.warning(
                     "optional application %r failed to start: %s", mount.spec.name, exc
                 )
                 continue
             started.append(mount)
+        self._set_mounts(started)
 
     async def shutdown(self) -> None:
         await self._shutdown_reverse(self._ordered)
@@ -170,6 +176,7 @@ def build_router(apps: Iterable[AppSpec], make_adapter) -> Router:
     for spec in apps:
         try:
             obj = import_app(spec.module, interface=spec.interface)
+            adapter, lifespan = make_adapter(obj, spec)
         except Exception as exc:
             if spec.optional:
                 # A missing optional app degrades a feature; it must not take
@@ -177,7 +184,6 @@ def build_router(apps: Iterable[AppSpec], make_adapter) -> Router:
                 log.warning("optional application %r failed to load: %s", spec.name, exc)
                 continue
             raise
-        adapter, lifespan = make_adapter(obj, spec)
         mounts.append(
             Mount(
                 spec=spec,
