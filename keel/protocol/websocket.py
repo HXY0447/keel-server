@@ -313,12 +313,12 @@ class WebSocketSession:
             # whether to accept; that is what lets an app reject with a status.
             self._connect_delivered = True
             return {"type": "websocket.connect"}
-        if self._disconnect is not None:
-            # Every later receive repeats the disconnect rather than blocking:
-            # an application that loops on receive must not hang after close.
+        # The disconnect is queued after all complete messages. Only repeat
+        # it once the application has drained the queue.
+        if self._disconnect is not None and self._inbox.empty():
             return self._disconnect
         event = await self._inbox.get()
-        if event is not self._disconnect and self._reading_paused:
+        if self._disconnect is None and self._reading_paused:
             if self._inbox.qsize() < INBOX_LIMIT // 2:
                 self._reading_paused = False
                 self._protocol.resume_reading()
@@ -495,6 +495,8 @@ class WebSocketSession:
         self._finalize()
 
     def _deliver(self, event: Message) -> None:
+        if self._disconnect is not None:
+            return
         self._inbox.put_nowait(event)
         if not self._reading_paused and self._inbox.qsize() >= INBOX_LIMIT:
             # Stop reading the socket; the peer's TCP window is the cheapest

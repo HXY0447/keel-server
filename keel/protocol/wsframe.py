@@ -137,7 +137,10 @@ def encode(opcode: int, payload: bytes = b"", *, fin: bool = True) -> bytes:
 def encode_close(code: int = CLOSE_NORMAL, reason: str = "") -> bytes:
     if not valid_close_code(code):
         raise ValueError(f"close code {code} may not be sent on the wire")
-    encoded = reason.encode("utf-8")[:MAX_CLOSE_REASON]
+    encoded = reason.encode("utf-8")
+    if len(encoded) > MAX_CLOSE_REASON:
+        # The original encoding is valid. Only the last code point can be partial.
+        encoded = encoded[:MAX_CLOSE_REASON].decode("utf-8", "ignore").encode("utf-8")
     return encode(OP_CLOSE, code.to_bytes(2, "big") + encoded)
 
 

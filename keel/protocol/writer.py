@@ -74,6 +74,18 @@ class ResponseWriter:
             if name.lower() == b"content-length":
                 self.content_length = int(value)
 
+        # A length on a 304 describes the selected representation. Like
+        # HEAD, there is no response body to count or delimit.
+        body_allowed = not self.head_request and status not in (204, 304)
+        if body_allowed and self._protocol.http_version == "1.0" and self.content_length is None:
+            # HTTP/1.0 cannot delimit a stream with chunked encoding.
+            self._protocol.close_after_response()
+            prepared = [
+                (name, value) for name, value in prepared
+                if name.lower() not in (b"connection", b"transfer-encoding")
+            ]
+            prepared.append((b"connection", b"close"))
+
         self.status = status
         self.headers = prepared
         self.headers_sent = True
@@ -100,7 +112,7 @@ class ResponseWriter:
         # arrives in the same loop turn. Never wait on the app for a flush.
         if (
             sys.platform == "win32"
-            and not self.head_request
+            and body_allowed
             and self.content_length is not None
             and 0 < self.content_length <= _HIGH_WATERMARK
         ):
@@ -161,6 +173,7 @@ class ResponseWriter:
         if (
             self.content_length is not None
             and not self.head_request
+            and self.status != 304
             and self.bytes_sent != self.content_length
         ):
             log.error(

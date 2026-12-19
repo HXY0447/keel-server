@@ -50,6 +50,20 @@ class HTTP1Tests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await asyncio.sleep(0)
 
+    async def test_304_length_is_metadata_and_connection_can_be_reused(self):
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 304,
+                        "headers": [(b"content-length", b"123")]})
+            await send({"type": "http.response.body", "body": b""})
+
+        for parser in ("h11", "auto"):
+            with self.subTest(parser=parser):
+                proto, transport = await open_connection(app, parser=parser)
+                await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n" * 2)
+                self.assertFalse(transport.aborted)
+                self.assertEqual(transport.text.count("HTTP/1.1 304"), 2)
+                self.assertEqual(transport.text.lower().count("content-length: 123"), 2)
+
     async def test_simple_get(self):
         proto, transport = await open_connection(ok_app)
         await pump(proto, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")

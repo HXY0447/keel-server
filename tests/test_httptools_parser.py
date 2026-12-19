@@ -411,6 +411,17 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"200 OK", raw)
         self.assertTrue(raw.endswith(b"/parsed"), raw)
 
+    async def test_http10_stream_ends_by_closing_even_with_keep_alive(self):
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200})
+            await send({"type": "http.response.body", "body": b"stream"})
+
+        _, port = await self.start(app, idle_timeout=30)
+        raw = await self.exchange(port, b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+        self.assertIn(b"connection: close", raw.lower())
+        self.assertNotIn(b"transfer-encoding", raw.lower())
+        self.assertTrue(raw.endswith(b"\r\n\r\nstream"))
+
     async def test_keep_alive_recycles_the_parser(self):
         async def app(scope, receive, send):
             await send(

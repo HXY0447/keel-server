@@ -128,6 +128,14 @@ class FrameEncodeTests(unittest.TestCase):
         self.assertEqual(payload[:2], struct.pack("!H", 1000))
         self.assertEqual(payload[2:], b"bye")
 
+    def test_close_reason_truncates_at_utf8_boundary(self):
+        for size in (119, 120, 121, 122):
+            prefix = "x" * size
+            payload = encode_close(1000, prefix + "\U0001f600more")[2:]
+            self.assertLessEqual(len(payload), 125)
+            expected = prefix + ("\U0001f600" if size == 119 else "")
+            self.assertEqual(decode_close(payload), (1000, expected))
+
     def test_a_reserved_close_code_cannot_be_sent(self):
         for code in (1005, 1006, 1015, 999, 500):
             with self.subTest(code=code), self.assertRaises(ValueError):
@@ -708,6 +716,33 @@ class RoutingAndLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b"not supported", body)
         finally:
             await server.shutdown(timeout=5)
+
+    async def test_peer_close_follows_already_queued_messages(self):
+        events = []
+        release = asyncio.Event()
+        done = asyncio.Event()
+
+        async def app(scope, receive, send):
+            await receive()
+            await send({"type": "websocket.accept"})
+            await release.wait()
+            for _ in range(4):
+                events.append(await receive())
+            done.set()
+
+        server, port = await start_ws_server(app)
+        self.addAsyncCleanup(server.shutdown, timeout=5)
+        client = await WSClient.connect(port)
+        self.addCleanup(client.abort)
+        await client.send_text("one")
+        await client.send_text("two")
+        await client.send_close(1000, "bye")
+        self.assertEqual((await client.recv())[0], "close")
+        release.set()
+        await asyncio.wait_for(done.wait(), 2)
+        self.assertEqual([event.get("text") for event in events[:2]], ["one", "two"])
+        self.assertEqual(events[2], {"type": "websocket.disconnect", "code": 1000, "reason": "bye"})
+        self.assertEqual(events[3], events[2])
 
     async def test_drain_closes_sessions_with_1001(self):
         closed = asyncio.Event()
