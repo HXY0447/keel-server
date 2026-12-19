@@ -497,19 +497,30 @@ class Arbiter:
                 # forked before it made it into the table. Neither is an error.
                 log.debug("reaped untracked pid %d", info.pid)
                 continue
+            # waitpid can win the race with the next pipe poll. Collect
+            # pending snapshots before retirement, without acting on control
+            # messages (or handling EOF a second time) for a dead worker.
+            if handle.channel is not None:
+                frames, _ = self._receive_frames(handle)
+                for frame in frames:
+                    if frame.kind == Message.METRICS:
+                        self._apply_metrics(handle, frame, now)
             self._record_exit(handle, now, info.exit_code, info.signal, "process exit")
 
     # ---- 3. channels --------------------------------------------------
+    @staticmethod
+    def _receive_frames(handle: WorkerHandle):
+        try:
+            return handle.channel.hb.recv()
+        except ChannelError as exc:
+            log.error("worker %d sent malformed data: %s", handle.wid, exc)
+            return [], True
+
     def _read_pipes(self, now: float) -> None:
         for handle in list(self.table):
-            channel = handle.channel
-            if channel is None:
+            if handle.channel is None:
                 continue
-            try:
-                frames, eof = channel.hb.recv()
-            except ChannelError as exc:
-                log.error("worker %d sent malformed data: %s", handle.wid, exc)
-                frames, eof = [], True
+            frames, eof = self._receive_frames(handle)
             for frame in frames:
                 self._handle_frame(handle, frame, now)
             if eof and not handle.exit_handled:
@@ -1059,7 +1070,7 @@ class Arbiter:
         ):
             log.info("reload (%s): configuration is unchanged", reason)
             return
-        if changes.is_empty and force_rollout and self.cfg.preload:
+        if changes.is_empty and force_rollout and self._preloaded is not None:
             # With --preload the master imported the application once and the
             # workers inherited it: replacing them inherits the *old* modules, so
             # the code change would be rolled out unchanged. Say so instead of

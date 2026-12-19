@@ -275,6 +275,35 @@ class ReloadAcknowledgementTests(unittest.TestCase):
         self.assertEqual(arb._max_snapshot_age, 12)
         self.assertIn(1, arb._ack_deadline)
 
+    def test_reaped_worker_contributes_its_final_snapshot_once(self):
+        def report(total, final=False):
+            snapshot = {"f": [{"n": "requests_total", "k": "counter", "s": [[total]]}]}
+            self.worker.hb_child.send_json(Message.METRICS, {"snapshot": snapshot, "final": final})
+
+        report(5)
+        self.arb._tick()
+        report(10, final=True)
+        self.spawner.crash(1, code=0)
+        self.arb._tick()
+        self.arb._tick()
+        merged = self.arb.metrics.merged()
+        self.assertEqual(merged.families["requests_total"].samples[()], 10)
+        self.assertNotIn(1, self.arb.metrics.ages(self.clock.t))
+
+    def test_replacement_exit_before_ready_aborts_before_any_drain(self):
+        arb = self.arb
+        previous = arb.cfg
+        arb._load_candidate = lambda: previous.merge(threads=20)
+        arb._request_reload("test")
+        arb._tick()
+        self.spawner.crash(2, code=int(ExitCode.CONFIG))
+        arb._tick()
+        self.assertFalse(arb._stopping)
+        self.assertIsNone(arb._rollout)
+        self.assertEqual(arb.cfg, previous)
+        self.assertEqual(arb.table.get(1).state, WorkerState.READY)
+        self.assertEqual(arb._reload_failures, {"roll": 1})
+
     def test_broken_replacement_does_not_stop_the_serving_worker(self):
         arb = self.arb
         previous = arb.cfg
@@ -853,12 +882,27 @@ class WatchedFileTests(unittest.TestCase):
         finally:
             arb._cleanup()
 
+    def test_unsupported_preload_still_reloads_watched_code(self):
+        arb, spawner, clock = self._arbiter()
+        self.addCleanup(arb._cleanup)
+        spawner.supports_preload = False
+        arb.cfg = arb.cfg.merge(preload=True)
+        arb._prepare_app()
+        self.assertIsNone(arb._preloaded)
+        self._start(arb, spawner)
+        arb._load_candidate = lambda: arb.cfg
+        self._touch(self.app, "v = 4\n")
+        self._fire(arb, clock)
+        self.assertIsNotNone(arb._rollout)
+        self.assertGreater(spawner.spawn_count, 1)
+
     def test_preload_cannot_pick_up_a_code_change(self):
         """--preload imported the modules in the master; new workers inherit them."""
         arb, spawner, clock = self._arbiter()
         try:
             self._start(arb, spawner)
             arb.cfg = arb.cfg.merge(preload=True)
+            arb._preloaded = object()
             arb._load_candidate = lambda: arb.cfg
 
             self._touch(self.app, "v = 3\n")

@@ -95,17 +95,8 @@ class Rollout:
         draining = [h for h in old if h.state is WorkerState.DRAINING]
         booting = [h for h in new if h.state is WorkerState.BOOTING]
 
-        # A new worker that failed to boot is a failed rollout, not a retry.
-        # Retrying would flap: the same broken code is about to be spawned again.
-        for handle in new:
-            if handle.state is WorkerState.EXITED and handle.ready_at is None:
-                self.state = RolloutState.ABORTED
-                self.abort_reason = (
-                    f"worker {handle.wid} exited before becoming ready "
-                    f"(code={handle.exit_code}, signal={handle.exit_signal})"
-                )
-                return Step.FAILED, None
-
+        # The arbiter handles failed boots when it reaps a worker. Only
+        # live workers reach step(), so here we check for stalled boots.
         overdue = [
             handle
             for handle in booting
@@ -147,6 +138,12 @@ class Rollout:
             if not old:
                 self.state = RolloutState.TRIM
             else:
+                # Once the probe succeeds, fill spare slots before draining.
+                # A booting replacement occupies surge but provides no capacity.
+                if self.state is RolloutState.DRAIN_OLD and grow is Step.SPAWN:
+                    return Step.SPAWN, None
+                if booting and len(new_ready) + len(old_ready) <= self.target:
+                    return Step.WAIT, None
                 if len(draining) >= self.max_draining:
                     return Step.WAIT, None
                 if self.state is RolloutState.DRAIN_OLD and not new_ready:

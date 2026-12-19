@@ -100,7 +100,7 @@ class RolloutTests(unittest.TestCase):
                             live.append(worker(initial + tick, version=2))
                         elif action is Step.DRAIN:
                             live.remove(victim)
-                            self.assertGreaterEqual(len(live), floor)
+                            self.assertGreaterEqual(len(live), target)
                         else:
                             self.fail((initial, target, ratio, action, r.state))
                     self.assertIs(r.state, RolloutState.DONE)
@@ -124,20 +124,24 @@ class RolloutTests(unittest.TestCase):
         self.assertIs(action, Step.DRAIN)
         self.assertEqual(victim.wid, 1, "the oldest worker should go first")
 
-    def test_a_new_worker_that_cannot_boot_aborts_before_any_drain(self):
-        rollout = Rollout(target=2, version=2, min_healthy=1)
-        live = [worker(1, version=1), worker(2, version=1)]
-        rollout.step(live=live, now=0.0, boot_timeout=10)  # SPAWN
-
-        dead = worker(3, version=2, state=WorkerState.EXITED)
-        dead.ready_at = None
-        live.append(dead)
-        action, _ = rollout.step(live=live, now=1.0, boot_timeout=10)
-        self.assertIs(action, Step.FAILED)
-        self.assertIs(rollout.state, RolloutState.ABORTED)
-        self.assertIn("before becoming ready", rollout.abort_reason)
-        # The old workers were never asked to leave.
-        self.assertEqual(rollout.drained, 0)
+    def test_spare_slots_are_filled_before_draining(self):
+        for target in (4, 8):
+            with self.subTest(target=target):
+                rollout = Rollout(target, 2, target // 2, surge=target // 4)
+                live = [worker(i, version=1) for i in range(4)]
+                live.append(worker(4, version=2))  # probe succeeded
+                while len(live) < target + rollout.surge:
+                    action, _ = rollout.step(live=live, now=0, boot_timeout=10)
+                    self.assertIs(action, Step.SPAWN)
+                    live.append(worker(len(live), version=2, state=WorkerState.BOOTING))
+                if target == 8:
+                    action, _ = rollout.step(live=live, now=1, boot_timeout=10)
+                    self.assertIs(action, Step.WAIT)
+                    for h in live:
+                        h.mark_ready(2)
+                action, victim = rollout.step(live=live, now=3, boot_timeout=10)
+                self.assertIs(action, Step.DRAIN)
+                self.assertFalse(rollout.is_new(victim))
 
     def test_rollout_that_cannot_progress_releases_capacity_control(self):
         r = Rollout(target=1, version=2, min_healthy=1)
@@ -235,7 +239,7 @@ class RolloutTests(unittest.TestCase):
             ready = [h for h in live if h.state is WorkerState.READY]
             floor = min(floor, len(ready))
         self.assertIs(rollout.state, RolloutState.DONE)
-        self.assertGreaterEqual(floor, rollout.min_healthy)
+        self.assertGreaterEqual(floor, rollout.target)
         self.assertEqual(
             sorted(h.wid for h in live if h.state is WorkerState.READY), [3, 4]
         )
