@@ -60,13 +60,7 @@ Use `keel init <filename>` to generate an example configuration file, in case yo
 | Reloading | Three triggers that cause the server reload: SIGHUP signal, config file change, code change under `reload_dirs`. TLS certificate and key files will be reloaded, too. |
 | Supervision | The Master periodically checks and restarts stuck Workers, waits for Workers to finish processing all connections during graceful shutdown, and supports rolling replacement. Different configuration changes use different update strategies, like HOT-M, HOT-W, Replacement. | 
 | Limitations | You can explicitly set the following limitations: `max_connections`, `max_inflight`, `wsgi_queue_limit`, `header_timeout`, `body_timeout`, `send_timeout`, `request_timeout`, `max_request_line`, `max_header_size`, `max_header_count`, etc.
-| Logging | Control info will be written into stdout, and access info (one JSON object per request) will be written into the access log. Use `access_log_sample_rate` to configure sampling (4xx/5xx requests will always be recorded). Log rotation is supported. Use SIGUSR1 to explicitly trigger. |
-
-By default, each worker batches access records in a background thread.
-Use `--no-access-log-thread` (TOML `access_log_thread = false`, environment
-`KEEL_ACCESS_LOG_THREAD=false`) to write each record synchronously on the worker's
-event loop. Slow file or stderr writes can delay other requests on that worker.
-Use `--no-access-log` to disable access logging entirely.
+| Logging | Control info will be written into stdout, and access info (one JSON object per request) will be written into the access log. Use `access_log_sample_rate` to configure sampling (4xx/5xx requests will always be recorded). Log rotation is supported, use SIGUSR1 to explicitly trigger. By default, each worker batches access records in a background thread. Use `--no-access-log-thread` to write synchronously.|
 
 ## Metrics
 
