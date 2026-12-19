@@ -62,7 +62,6 @@ class OutputBridge:
         "_finished",
         "_aborted",
         "_head_queued",
-        "_body_started",
         "error",
         "bytes_queued",
     )
@@ -77,7 +76,6 @@ class OutputBridge:
         self._finished = False
         self._aborted = False
         self._head_queued = False
-        self._body_started = False
         self.error: BaseException | None = None
         self.bytes_queued = 0
 
@@ -85,30 +83,14 @@ class OutputBridge:
     def set_head(self, status: int, headers: list[tuple[bytes, bytes]]) -> None:
         with self._cond:
             if self._head_queued:
-                # A second start_response() is only legal while nothing has been
-                # written; replacing in place keeps the queue ordered.
-                if self._body_started:
-                    raise AssertionError("response head already sent")
-                for index, item in enumerate(self._items):
-                    if item[0] is _HEAD:
-                        self._items[index] = (_HEAD, status, headers)
-                        break
-                else:  # pragma: no cover - head is always queued first
-                    raise AssertionError("response head already sent")
-            else:
-                self._items.append((_HEAD, status, headers))
-                self._head_queued = True
-            self._cond.notify_all()
+                raise AssertionError("response head already sent")
+            self._items.append((_HEAD, status, headers))
+            self._head_queued = True
         self._signal()
 
     @property
     def head_queued(self) -> bool:
         return self._head_queued
-
-    @property
-    def body_started(self) -> bool:
-        with self._cond:
-            return self._body_started
 
     def emit(self, chunk: bytes) -> None:
         """Queue one body chunk, blocking while the window is full."""
@@ -118,7 +100,6 @@ class OutputBridge:
             if self._aborted:
                 raise ClientGone()
             self._credit -= 1
-            self._body_started = True
             self._items.append((_BODY, chunk))
             self._cond.notify_all()
         self.bytes_queued += len(chunk)
@@ -220,7 +201,7 @@ class WSGIResponder:
             # over if bytes are already on the wire; otherwise the replacement
             # headers win. The traceback must not leak past this call.
             try:
-                if self._bridge.body_started:
+                if self._bridge.head_queued:
                     raise exc_info[1].with_traceback(exc_info[2])
             finally:
                 exc_info = None
@@ -233,12 +214,12 @@ class WSGIResponder:
         self._status_line = reason
         self.headers = prepared
         self.headers_set = True
-        self._bridge.set_head(code, prepared)
         return self.write
 
     def write(self, data) -> None:
         if not self.headers_set:
             raise AssertionError("write() called before start_response()")
+        self._commit_head()
         self._write_used = True
         self._emit(data)
 
@@ -249,6 +230,7 @@ class WSGIResponder:
             # A bare bytes response is a common mistake; treat it as one chunk
             # rather than iterating an integer sequence.
             self._emit(result)
+            self._commit_head()
             return
 
         if not self._write_used:
@@ -267,13 +249,18 @@ class WSGIResponder:
                 except Exception:  # pragma: no cover - app's own cleanup
                     log.exception("application raised while closing its iterable")
 
+        self._commit_head()
+
+    def _commit_head(self) -> None:
+        # PEP 3333 allows replacement via exc_info until write(), the first
+        # non-empty yield, or exhaustion. Keep headers local until then.
+        if self.headers_set and not self._bridge.head_queued:
+            self._bridge.set_head(self.status, self.headers)
+
     def _maybe_set_content_length(self, length: int) -> None:
         if any(name.lower() == b"content-length" for name, _ in self.headers):
             return
         self.headers.append((b"content-length", b"%d" % length))
-        # The head was queued when start_response() ran; replace it so the
-        # framing header actually goes out instead of being added locally.
-        self._bridge.set_head(self.status, self.headers)
 
     def _emit(self, data) -> None:
         chunk = _as_bytes(data)
@@ -281,6 +268,7 @@ class WSGIResponder:
             return
         if not self.headers_set:
             raise AssertionError("response body produced before start_response()")
+        self._commit_head()
         self._bridge.emit(chunk)
 
 

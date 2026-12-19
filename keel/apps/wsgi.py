@@ -120,12 +120,6 @@ class WSGIAdapter:
         )
         environ = self.build_environ(cycle, pipe)
         state = _TaskState()
-        declared = _declared_length(cycle.headers)
-        if declared is not None and declared > cycle.max_drain_bytes:
-            # Too big to throw away later: say so before the head is written,
-            # so the client is not invited to reuse the connection.
-            cycle.close_after_response()
-
         pump_task: asyncio.Task | None = None
 
         def start_pump() -> None:
@@ -174,7 +168,15 @@ class WSGIAdapter:
             return
 
         try:
-            completed = await self._drive(cycle, bridge)
+            completed = await self._drive(cycle, bridge, pipe)
+            if completed and bridge.error is None and bridge.head_queued:
+                await cycle.end_response()
+                if not pipe.fully_consumed():
+                    # Drain before cleanup cancels the pump and clears its buffer.
+                    if self._over_budget(cycle, pipe) or not await self._discard_remaining(
+                        pipe, _spawn, cycle.max_drain_bytes
+                    ):
+                        cycle.close_after_response()
             if pump_task is not None and pump_task.done():
                 # A body error stops the bridge. Only the request task may
                 # choose between writing an error response and aborting.
@@ -216,21 +218,17 @@ class WSGIAdapter:
             await self._send_error(cycle, 500, b"Internal Server Error")
             return
 
-        await cycle.end_response()
-
-        if not pipe.fully_consumed():
-            # Whatever the application left behind is still in flight. Reading it
-            # and throwing it away is what keeps a keep-alive connection usable;
-            # if it is too big (or the client stalls) the connection must close,
-            # because those bytes would otherwise be parsed as a new request.
-            drained = await self._discard_remaining(pipe, start_pump, cycle.max_drain_bytes)
-            if not drained:
-                cycle.close_after_response()
-
         self._maybe_recycle(pool)
 
-    async def _drive(self, cycle, bridge) -> bool:
+    @staticmethod
+    def _over_budget(cycle, pipe: BodyPipe) -> bool:
+        declared = _declared_length(cycle.headers)
+        return declared is not None and declared - pipe.bytes_read > cycle.max_drain_bytes
+
+    async def _drive(self, cycle, bridge, pipe: BodyPipe) -> bool:
         def on_head(status: int, headers) -> None:
+            if self._over_budget(cycle, pipe):
+                cycle.close_after_response()
             cycle.start_response(status, headers)
 
         async def on_body(chunk: bytes) -> None:
@@ -252,7 +250,7 @@ class WSGIAdapter:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _DRAIN_DEADLINE
         dropped = 0
-        while dropped < budget:
+        while not pipe.aborted and dropped < budget:
             dropped += pipe.discard(budget - dropped)
             if pipe.at_eof():
                 return True

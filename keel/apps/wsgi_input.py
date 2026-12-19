@@ -74,6 +74,11 @@ class BodyPipe:
         return self._bytes_fed
 
     @property
+    def bytes_read(self) -> int:
+        with self._cond:
+            return self._bytes_fed - len(self._buf)
+
+    @property
     def aborted(self) -> bool:
         with self._cond:
             return self._aborted
@@ -153,56 +158,37 @@ class BodyPipe:
                 pass
 
     def read(self, size: int = -1) -> bytes:
-        self._note_started()
-        with self._cond:
-            if size is None or size < 0:
-                while not self._eof and not self._aborted:
-                    self._cond.wait(_POLL)
-                data = bytes(self._buf)
-                self._buf.clear()
-                self._release_space_locked()
-                if not data and self._aborted:
-                    raise ClientDisconnected("client disconnected while reading body")
-                return data
-
-            while len(self._buf) < size and not self._eof and not self._aborted:
-                self._cond.wait(_POLL)
-            take = min(size, len(self._buf))
-            data = bytes(self._buf[:take])
-            del self._buf[:take]
-            self._release_space_locked()
-            if not data and self._aborted:
-                raise ClientDisconnected("client disconnected while reading body")
-            return data
+        return self._read(size, line=False)
 
     def readline(self, limit: int = -1) -> bytes:
+        return self._read(limit, line=True)
+
+    def _read(self, size: int, *, line: bool) -> bytes:
         self._note_started()
+        remaining = -1 if size is None else size
+        chunks = []
         with self._cond:
-            while True:
-                idx = self._buf.find(b"\n")
-                if idx >= 0:
-                    end = idx + 1
-                    if limit is not None and 0 <= limit < end:
-                        end = limit
-                    data = bytes(self._buf[:end])
-                    del self._buf[:end]
-                    self._release_space_locked()
-                    return data
-                if limit is not None and 0 <= limit <= len(self._buf):
-                    data = bytes(self._buf[:limit])
-                    del self._buf[:limit]
-                    self._release_space_locked()
-                    return data
-                if self._eof or self._aborted:
-                    data = bytes(self._buf)
-                    self._buf.clear()
-                    self._release_space_locked()
-                    if not data and self._aborted:
-                        raise ClientDisconnected(
-                            "client disconnected while reading body"
-                        )
-                    return data
-                self._cond.wait(_POLL)
+            # Release space as we go. Waiting for the entire read to fit
+            # would deadlock an upload larger than the pipe window.
+            while remaining:
+                while not self._buf and not self._eof and not self._aborted:
+                    self._cond.wait(_POLL)
+                if self._aborted:
+                    raise ClientDisconnected("client disconnected while reading body")
+                if not self._buf:
+                    break
+                take = len(self._buf) if remaining < 0 else min(remaining, len(self._buf))
+                newline = self._buf.find(b"\n", 0, take) if line else -1
+                if newline >= 0:
+                    take = newline + 1
+                chunks.append(bytes(self._buf[:take]))
+                del self._buf[:take]
+                self._release_space_locked()
+                if newline >= 0:
+                    break
+                if remaining > 0:
+                    remaining -= take
+        return b"".join(chunks)
 
     def readall(self) -> bytes:
         return self.read(-1)

@@ -332,6 +332,40 @@ class RequestBodyTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await server.shutdown(timeout=5)
 
+    async def test_drain_budget_applies_only_to_unread_tail(self):
+        size = 1024 * 1024 + 16
+
+        def app(environ, start_response):
+            start_response("200 OK", [])
+            if environ["REQUEST_METHOD"] == "POST":
+                unread = int(environ["PATH_INFO"][1:])
+                data = environ["wsgi.input"].read(size - unread)
+                return [str(len(data)).encode()]
+            return [b"ok"]
+
+        server, port = await start_wsgi(app, max_drain_bytes=16)
+        self.addAsyncCleanup(server.shutdown, timeout=5)
+        for unread in (0, 16, 17):
+            with self.subTest(unread=unread):
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                try:
+                    writer.write(
+                        f"POST /{unread} HTTP/1.1\r\nHost: t\r\nContent-Length: {size}\r\n\r\n".encode()
+                        + b"x" * size
+                    )
+                    await writer.drain()
+                    _, headers, body = await read_response(reader)
+                    self.assertEqual(body, str(size - unread).encode())
+                    if unread > 16:
+                        self.assertEqual(headers.get(b"connection"), b"close")
+                        continue
+                    self.assertNotEqual(headers.get(b"connection"), b"close")
+                    writer.write(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+                    await writer.drain()
+                    self.assertEqual((await read_response(reader))[2], b"ok")
+                finally:
+                    writer.close()
+
     async def test_body_too_large_to_drain_announces_close(self):
         def app(environ, start_response):
             start_response("200 OK", [("content-length", "2")])
@@ -354,6 +388,23 @@ class RequestBodyTests(unittest.IsolatedAsyncioTestCase):
 # response construction
 # ----------------------------------------------------------------------------
 class ResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_delayed_single_chunk_infers_length_before_sending_headers(self):
+        loop = asyncio.get_running_loop()
+        release = threading.Event()
+
+        def app(environ, start_response):
+            start_response("200 OK", [])
+            loop.call_soon_threadsafe(loop.call_soon, release.set)
+            if not release.wait(2):
+                raise TimeoutError
+            return [b"hello"]
+
+        server, port = await start_wsgi(app)
+        self.addAsyncCleanup(server.shutdown, timeout=5)
+        _, headers, body = await call(port, b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+        self.assertEqual(headers[b"content-length"], b"5")
+        self.assertEqual(body, b"hello")
+
     async def test_write_callable_is_interleaved_in_order(self):
         def app(environ, start_response):
             write = start_response("200 OK", [("content-type", "text/plain")])
