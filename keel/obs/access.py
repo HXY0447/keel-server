@@ -1,6 +1,6 @@
-"""Access log: one JSON object per request, written off the request path.
+"""Access log: one JSON object per logged request.
 
-A request must never wait for a log line. The rules that make that true:
+By default, a background thread keeps logging off the request path:
 
 * ``record()`` appends to a bounded queue and returns; it never formats JSON,
   never touches the stream and never blocks. Formatting 10k lines per second
@@ -12,7 +12,13 @@ A request must never wait for a log line. The rules that make that true:
 * a dedicated flusher thread batches (100 ms, or 1000 records) into one write;
 * when the queue is full the *record* is dropped and counted
   (``keel_access_log_dropped_total``) - the alternative is unbounded memory or a
-  stalled worker, and neither is acceptable for a log;
+  stalled worker, and neither is acceptable for a log.
+
+With ``access_log_thread = false``, ``record()`` bypasses the queue and
+writes each record on the worker's event loop. Slow output can block the worker.
+
+In both modes:
+
 * successful requests are sampled, failures never are: losing 99% of 200s is a
   volume decision, losing the one 500 you needed is a debugging disaster;
 * request headers are never logged at all, which is a stronger form of the
@@ -33,8 +39,8 @@ picks the records up for free) or a file (``access_log_file``). A file sink:
   ``SIGUSR1`` forces one immediately;
 * rotates by size itself when ``access_log_max_bytes`` is set, under a lock file
   so two workers cannot rotate at the same time;
-* never raises from the flusher thread: a full disk costs records and bumps
-  ``write_errors``, it does not stop the server.
+* counts write failures in ``write_errors`` so a full disk costs records
+  without stopping the server.
 """
 
 from __future__ import annotations
@@ -390,6 +396,7 @@ class AccessLogger:
         clock: Callable[[], float] = time.time,
         rand: Callable[[], float] = random.random,
         on_drop: Callable[[int], None] | None = None,
+        threaded: bool = True,
         start: bool = True,
     ) -> None:
         # ``path`` wins over ``stream``: a configured file is explicit intent.
@@ -409,12 +416,13 @@ class AccessLogger:
         self._clock = clock
         self._rand = rand
         self._on_drop = on_drop
-        #: Queued *entry dicts*, not formatted lines: serialising here would put
-        #: json.dumps on the request path (see the module docstring).
+        # start=False leaves a threaded logger's queue for manual flush().
+        # threaded=False skips the queue altogether.
+        self._threaded = threaded
         self._queue: deque[dict[str, Any]] = deque()
         self._cv = threading.Condition()
-        # Serialize consumers from dequeue through write. Producers only
-        # acquire _cv and never wait for disk I/O.
+        # Serialize writes with reconfiguration and shutdown. In threaded
+        # mode producers only acquire _cv and never wait for disk I/O.
         self._io_lock = threading.RLock()
         self._closed = False
         self._thread: threading.Thread | None = None
@@ -425,7 +433,7 @@ class AccessLogger:
         #: One warning per failure streak, not per record: a full disk would
         #: otherwise produce a warning every 100ms and bury the first one.
         self._write_failed = False
-        if start:
+        if threaded and start:
             self._thread = threading.Thread(
                 target=self._run, name="keel-access-log", daemon=True
             )
@@ -447,19 +455,13 @@ class AccessLogger:
         app: str | None = None,
         force: bool = False,
     ) -> None:
-        """Queue one record. Never blocks, never raises.
-
-        Only field copies happen here plus one clock read: the timestamp must be
-        sampled now (flush time would lie about the request), everything else -
-        the ISO-8601 rendering and the JSON encoding - is the flusher's job.
-        """
+        """Sample a request, then queue it or write it synchronously."""
         if not force and status < 400 and self._sample_rate < 1.0:
             if self._rand() >= self._sample_rate:
                 self.sampled_out += 1
                 return
         entry: dict[str, Any] = {
-            #: Placeholder: ``_render`` turns it into the ``ts`` field. Kept as a
-            #: float so the expensive formatting stays off this call.
+            # Capture request time even if rendering is deferred.
             "_t": self._clock(),
             "level": "info",
             "logger": "keel.access",
@@ -478,6 +480,16 @@ class AccessLogger:
             entry["worker"] = self._worker
         if app:
             entry["app"] = app
+        if not self._threaded:
+            with self._io_lock:
+                if not self._closed:
+                    self.recorded += 1
+                    self._write([entry])
+                    return
+                self.dropped += 1
+            self._notify_drop(1)
+            return
+
         dropped = False
         with self._cv:
             if self._closed or len(self._queue) >= self._capacity:
@@ -521,7 +533,7 @@ class AccessLogger:
         return batch, self._closed
 
     def _render(self, entry: dict[str, Any]) -> str:
-        """Serialise one queued entry. Runs on the flusher thread, by design."""
+        """Serialise one access record."""
         if "_t" in entry:
             entry["ts"] = _timestamp(entry.pop("_t"))
         return json.dumps(entry, separators=(",", ":"), ensure_ascii=False)

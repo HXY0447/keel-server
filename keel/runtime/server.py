@@ -429,6 +429,7 @@ class Server:
                 backups=config.access_log_backups,
                 worker=self._worker_label,
                 sample_rate=config.access_log_sample_rate,
+                threaded=config.access_log_thread,
                 on_drop=self._note_access_drop,
             )
         except OSError as exc:
@@ -446,7 +447,7 @@ class Server:
             log.info("access log reopened (%s)", self.access.path or "stderr")
 
     def _note_access_drop(self, count: int) -> None:
-        """Visible cost of a full log queue, so it can be alerted on."""
+        """Count records lost to queue overflow or a failed write."""
         self.metrics.counter(
             "keel_access_log_dropped_total", "Access log lines dropped"
         ).inc(count)
@@ -594,13 +595,22 @@ class Server:
             self.access.close()
             self.access = None
             log.info("access log disabled")
-        elif self.access is None and fresh.access_log:
+        elif fresh.access_log and (
+            self.access is None or old.access_log_thread != fresh.access_log_thread
+        ):
+            # Open first so a failed reload leaves the previous logger usable.
+            previous = self.access
             self.access = self._build_access_logger(fresh)
-            log.info("access log enabled -> %s", fresh.access_log_file or "stderr")
+            if previous is not None:
+                previous.close()  # Drain queued records before serving the next request.
+            log.info(
+                "access log enabled (%s) -> %s",
+                "threaded" if fresh.access_log_thread else "synchronous",
+                fresh.access_log_file or "stderr",
+            )
         elif self.access is not None:
             if old_path != new_path:
-                # Point the existing logger at the new destination: the queue
-                # and the flusher thread survive, no records are lost.
+                # Keep the logger and its current write mode.
                 self.access.reconfigure(
                     path=fresh.access_log_file or None,
                     max_bytes=fresh.access_log_max_bytes,

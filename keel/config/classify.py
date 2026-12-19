@@ -81,6 +81,7 @@ _WORKER = frozenset(
         "drain_idle_grace",
         "log_level",
         "access_log",
+        "access_log_thread",
         "access_log_sample_rate",
         "access_log_file",
         "access_log_max_bytes",

@@ -130,6 +130,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="refuse WebSocket handshakes with 400 (e.g. a proxy terminates them)",
     )
     run_p.add_argument("--no-access-log", dest="access_log", action="store_false", default=None)
+    run_p.add_argument(
+        "--no-access-log-thread",
+        dest="access_log_thread",
+        action="store_false",
+        default=None,
+        help="write access records synchronously on the worker's event loop",
+    )
     tls = run_p.add_argument_group("TLS")
     tls.add_argument(
         "--tls-certfile", dest="tls_certfile", default=None, help="server certificate (PEM)"

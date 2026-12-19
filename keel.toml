@@ -59,6 +59,7 @@ ws_close_timeout = 5.0            # Wait for the peer's close frame
 # --- Logs and monitoring ----------------------------------------------------
 log_level = "info"                # debug | info | warning | error | critical
 access_log = true                 # One JSON record per logged request
+access_log_thread = true          # Set to false for synchronous writes on the worker event loop.
 access_log_sample_rate = 0.5      # Default 1.0. Sample half of successes, keep all 4xx/5xx.
 access_log_file = "./access.log"  # Default "" writes to stderr. The parent directory must exist.
 access_log_max_bytes = 1073741824 # Rotate at 1 GiB. Default 0 disables rotation.

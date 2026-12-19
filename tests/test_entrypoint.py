@@ -45,6 +45,12 @@ class CliTests(unittest.TestCase):
         self.assertIs(args.supervise, False)
         self.assertIsNone(args.workers)
 
+    def test_no_access_log_thread_keeps_logging_enabled(self):
+        self.assertIsNone(self.parse("app:app").access_log_thread)
+        args = self.parse("app:app", "--no-access-log-thread")
+        self.assertIs(args.access_log_thread, False)
+        self.assertIsNone(args.access_log)
+
     def test_workers_default_is_unset_so_the_config_decides(self):
         self.assertIsNone(self.parse("app:app").workers)
 

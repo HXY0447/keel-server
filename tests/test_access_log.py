@@ -76,6 +76,40 @@ class LoggerTests(unittest.TestCase):
         logger.flush()
         self.assertEqual(len(self.lines(stream)), 2)
 
+    def test_synchronous_logging_writes_on_the_caller_without_queueing(self):
+        writers = []
+
+        class Stream(io.StringIO):
+            def write(self, data):
+                writers.append(threading.current_thread())
+                return super().write(data)
+
+        stream = Stream()
+        logger = AccessLogger(stream=stream, threaded=False, sample_rate=0.0)
+        self.addCleanup(logger.close)
+        self.assertIsNone(logger._thread)
+        logger.record(method="GET", path="/ok", status=200, duration=0)
+        logger.record(method="GET", path="/error", status=500, duration=0)
+        self.assertEqual(writers, [threading.current_thread()])
+        self.assertEqual([entry["path"] for entry in self.lines(stream)], ["/error"])
+        self.assertEqual(logger.pending, 0)
+        self.assertEqual(logger.recorded, 1)
+        self.assertEqual(logger.sampled_out, 1)
+
+        logger.close()
+        logger.record(method="GET", path="/late", status=500, duration=0)
+        self.assertEqual(logger.dropped, 1)
+        self.assertEqual(len(writers), 1)
+
+    def test_synchronous_write_failure_counts_the_drop_immediately(self):
+        lost = []
+        logger, stream = self.make(threaded=False, on_drop=lost.append)
+        stream.close()
+        logger.record(method="GET", path="/x", status=200, duration=0)
+        self.assertEqual(logger.write_errors, 1)
+        self.assertEqual(logger.dropped, 1)
+        self.assertEqual(lost, [1])
+
     def test_flusher_thread_writes_in_batches(self):
         stream = io.StringIO()
         logger = AccessLogger(stream=stream, interval=0.02, batch=3)
@@ -122,7 +156,7 @@ class LoggerTests(unittest.TestCase):
         self.assertLessEqual(len({i[:11] for i in ids}), 2)
 
     def test_record_does_not_serialise_on_the_request_path(self):
-        """The module promises no JSON on the caller's thread.
+        """Threaded mode keeps JSON off the caller's thread.
 
         Regression: ``record()`` used to call ``json.dumps`` (and format the
         ISO-8601 timestamp) before queueing, so every response paid for log
@@ -419,6 +453,7 @@ class FileConfigTests(unittest.TestCase):
     def test_the_log_file_is_a_hot_worker_setting(self):
         from keel.config.classify import HOT_W, class_of
 
+        self.assertEqual(class_of("access_log_thread"), HOT_W)
         self.assertEqual(class_of("access_log_file"), HOT_W)
         self.assertEqual(class_of("access_log_max_bytes"), HOT_W)
 
@@ -528,6 +563,32 @@ class ServerFileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["path"], "/logged")
         self.assertEqual(entries[0]["status"], 200)
+
+    async def test_reload_drains_the_thread_and_can_switch_back(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = directory / "access.log"
+        server, port = await self.start(access_log_file=str(path))
+        thread = server.access._thread
+        self.assertTrue(thread.is_alive())
+        await self.call(port, "/before")
+
+        server.apply_config(server.config.merge(access_log_thread=False))
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(server.access._thread)
+        await self.call(port, "/sync")
+        self.assertEqual(
+            [json.loads(line)["path"] for line in path.read_text(encoding="utf-8").splitlines()],
+            ["/before", "/sync"],
+        )
+
+        server.apply_config(server.config.merge(access_log_thread=True))
+        self.assertTrue(server.access._thread.is_alive())
+        await self.call(port, "/after")
+        server.access.flush()
+        self.assertEqual(
+            [json.loads(line)["path"] for line in path.read_text(encoding="utf-8").splitlines()],
+            ["/before", "/sync", "/after"],
+        )
 
     async def test_reload_switches_the_file_in_place(self):
         import dataclasses

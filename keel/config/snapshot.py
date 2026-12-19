@@ -173,6 +173,8 @@ class Config:
     # ---- observability -------------------------------------------------
     log_level: str = "info"
     access_log: bool = True
+    #: When false, the worker writes each access record synchronously.
+    access_log_thread: bool = True
     metrics_enabled: bool = True
     #: Where ``/metrics``, ``/healthz`` and ``/readyz`` are served. Empty or
     #: ``off`` disables the endpoint. It is separate from the business port on
