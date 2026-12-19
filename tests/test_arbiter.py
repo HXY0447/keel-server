@@ -215,7 +215,6 @@ def make_arbiter(config: Config, spawner: FakeSpawner = None, clock: FakeClock =
     arb = Arbiter(config, "tests.fake:app", spawner=spawner, clock=clock, rand=lambda: 0.5)
     arb._hub = FakeHub()
     arb._selector = selectors.DefaultSelector()
-    arb._listener = None
     return arb, spawner, clock
 
 

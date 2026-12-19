@@ -87,8 +87,8 @@ class SpawnResult:
 class Spawner:
     supports_preload = False
 
-    def __init__(self, listener: socket.socket, config) -> None:
-        self.listener = listener
+    def __init__(self, listener: socket.socket | tuple[socket.socket, ...], config) -> None:
+        self.listener = listener if isinstance(listener, tuple) else (listener,)
         self.config = config
         self._closing: set[int] = set()
 
@@ -203,7 +203,7 @@ class ForkSpawner(Spawner):
                 # Everything else the master owns (its self-pipe, other
                 # workers' channel ends) must not leak into the child.
                 self._close_in_child(
-                    keep=(ctl_c.fileno(), hb_c.fileno(), self.listener.fileno())
+                    keep=(ctl_c.fileno(), hb_c.fileno(), *(sock.fileno() for sock in self.listener))
                 )
                 _reset_signal_handlers()
                 set_parent_death_signal()
@@ -289,7 +289,7 @@ def worker_process_entry(spec: WorkerSpec, listener, ctl, hb) -> None:  # pragma
 
 class ProcessSpawner(Spawner):
 
-    def __init__(self, listener: socket.socket, config) -> None:
+    def __init__(self, listener: socket.socket | tuple[socket.socket, ...], config) -> None:
         super().__init__(listener, config)
         import multiprocessing
 
@@ -385,7 +385,7 @@ class ProcessSpawner(Spawner):
         self._procs.clear()
 
 
-def create_spawner(listener: socket.socket, config) -> Spawner:
+def create_spawner(listener: socket.socket | tuple[socket.socket, ...], config) -> Spawner:
     if can_fork():
         return ForkSpawner(listener, config)
     if sys.platform == "win32":

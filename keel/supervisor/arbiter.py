@@ -38,7 +38,7 @@ from keel.config.classify import diff
 from keel.config.loader import build as build_config
 from keel.errors import ConfigError, ExitCode, KeelError
 from keel.log import get_logger, set_log_prefix, setup_logging
-from keel.net.listener import close_listener, create_listener
+from keel.net.listener import close_listener, create_listeners
 from keel.obs.snapshot import decode_snapshot
 from keel.runtime import loop as event_loop
 from keel.runtime.internal_ep import COLLECT_TIMEOUT, InternalEndpoint, MetricsProvider
@@ -101,7 +101,7 @@ class Arbiter:
             window=config.flap_window, threshold=config.flap_threshold
         )
 
-        self._listener = None
+        self._listeners = ()
         self._selector: selectors.BaseSelector | None = None
         self._hub: SignalHub | None = None
         self._started_at = time.monotonic()
@@ -183,9 +183,9 @@ class Arbiter:
     # ==================================================================
     def _boot(self) -> None:
         cfg = self.cfg
-        self._listener = create_listener(cfg)
+        self._listeners = create_listeners(cfg)
         if self._spawner is None:
-            self._spawner = create_spawner(self._listener, cfg)
+            self._spawner = create_spawner(self._listeners, cfg)
         self._prepare_app()
         self._hub = SignalHub()
         self._hub.install()
@@ -1136,9 +1136,10 @@ class Arbiter:
         self.flaps = pol.FlapDetector(
             window=fresh.flap_window, threshold=fresh.flap_threshold
         )
-        if changes.hot_m.get("backlog") and self._listener is not None:
+        if changes.hot_m.get("backlog"):
             try:
-                self._listener.listen(fresh.backlog)
+                for listener in self._listeners:
+                    listener.listen(fresh.backlog)
             except OSError as exc:  # pragma: no cover - unusual
                 log.warning("cannot apply new backlog: %s", exc)
         return True
@@ -1550,9 +1551,9 @@ class Arbiter:
                 self._spawner.close()
             except Exception:  # pragma: no cover
                 pass
-        if self._listener is not None:
-            close_listener(self._listener, self.cfg)
-            self._listener = None
+        for listener in self._listeners:
+            close_listener(listener, self.cfg)
+        self._listeners = ()
 
 
 class _HubProvider(MetricsProvider):

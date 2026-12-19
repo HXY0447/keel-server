@@ -3,9 +3,8 @@
 The socket is created by the Master *before* any worker exists and inherited by
 every worker. Three consequences drive this module:
 
-1. ``SO_REUSEADDR`` must be set exactly once, before ``bind``; doing it per
-   worker would let two workers bind the same port on platforms where that is
-   permitted.
+1. Socket sharing options belong to the master. Windows requires exclusive
+   ownership, while POSIX permits reusing a recently closed address.
 2. The socket must never be closed by a worker on shutdown - only the Master
    owns the bind. A worker closing its descriptor removes it from the shared
    accept group, which is what we want, but the Master keeps accepting for the
@@ -24,7 +23,7 @@ from pathlib import Path
 
 from keel.errors import BindError
 
-__all__ = ["create_listener", "close_listener", "set_nonblocking"]
+__all__ = ["create_listener", "create_listeners", "close_listener", "set_nonblocking"]
 
 
 def set_nonblocking(sock: socket.socket) -> socket.socket:
@@ -34,6 +33,39 @@ def set_nonblocking(sock: socket.socket) -> socket.socket:
     except (AttributeError, OSError):  # pragma: no cover - platform quirk
         pass
     return sock
+
+
+def create_listeners(config) -> tuple[socket.socket, ...]:
+    """Bind both loopback families when localhost resolves to both.
+
+    Keep explicit addresses, inherited descriptors and Unix sockets singular.
+    Never substitute a wildcard for loopback or silently ignore a busy port.
+    """
+    if config.fd is not None or config.uds or config.host.lower() != "localhost":
+        return (create_listener(config),)
+    sockets = []
+    port = config.port
+    try:
+        hosts = dict.fromkeys(info[4][0] for info in _tcp_addresses(config))
+        for host in hosts:
+            try:
+                sock = create_listener(config.merge(host=host, port=port))
+            except BindError as exc:
+                cause = exc.__cause__
+                if isinstance(cause, OSError) and cause.errno in (
+                    errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL
+                ):
+                    continue
+                raise
+            sockets.append(sock)
+            port = sock.getsockname()[1]  # share the chosen ephemeral port
+        if not sockets:
+            raise BindError("no loopback address available for localhost")
+        return tuple(sockets)
+    except BaseException:
+        for sock in sockets:
+            sock.close()
+        raise
 
 
 def create_listener(config) -> socket.socket:
@@ -70,29 +102,42 @@ def _from_fd(config) -> socket.socket:
     return sock
 
 
-def _bind_tcp(config) -> socket.socket:
-    infos = socket.getaddrinfo(
-        config.host,
-        config.port,
-        type=socket.SOCK_STREAM,
-        flags=socket.AI_PASSIVE,
-    )
+def _tcp_addresses(config):
+    try:
+        infos = socket.getaddrinfo(
+            config.host, config.port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )
+    except OSError as exc:
+        raise BindError(f"cannot resolve listen address {config.host!r}: {exc}") from exc
     if not infos:
         raise BindError(f"cannot resolve listen address {config.host!r}")
-    family, socktype, proto, _canon, sockaddr = infos[0]
+    if config.host.lower() == "localhost":
+        # The single-socket API prefers the same family as the default host.
+        infos.sort(key=lambda info: info[0] != socket.AF_INET)
+    return infos
+
+
+def _bind_tcp(config) -> socket.socket:
+    family, socktype, proto, _canon, sockaddr = _tcp_addresses(config)[0]
     sock = socket.socket(family, socktype, proto)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    if config.reuse_port and hasattr(socket, "SO_REUSEPORT"):
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-    if family == socket.AF_INET6 and config.host in ("::", ""):
-        # Dual-stack only when the user asked for the wildcard; an explicit
-        # IPv6 address should not silently accept IPv4.
-        try:
-            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        except OSError:  # pragma: no cover - not all stacks allow it
-            pass
-    sock.bind(sockaddr)
-    return sock
+    try:
+        if os.name == "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if config.reuse_port and hasattr(socket, "SO_REUSEPORT"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        if family == socket.AF_INET6 and config.host in ("::", ""):
+            # Dual-stack only when the user asked for the wildcard.
+            try:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:  # pragma: no cover - not all stacks allow it
+                pass
+        sock.bind(sockaddr)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
 
 
 def _bind_uds(config) -> socket.socket:

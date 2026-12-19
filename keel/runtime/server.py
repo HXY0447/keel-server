@@ -50,13 +50,14 @@ class Server:
         config,
         app: Any,
         *,
-        listener: socket.socket | None = None,
+        listener: socket.socket | tuple[socket.socket, ...] | None = None,
         worker_label: str | None = None,
         access=None,
     ) -> None:
         self.config = config
         self.app = app
         self.listener = listener
+        self._extra_servers: list[asyncio.AbstractServer] = []
         self.metrics = MetricsRegistry()
         #: Name of the single application, if there is only one. Empty when a
         #: router is in charge (the matched mount's name is used per request).
@@ -220,18 +221,28 @@ class Server:
         cfg = self.config
         tls = self._tls_kwargs()
         if self.listener is not None:
+            sockets = self.listener if isinstance(self.listener, tuple) else (self.listener,)
             if _THREADED_ACCEPT:
                 # Never hand a socket that several processes call accept() on
                 # to the event loop; see ``_start_acceptor_thread``. TLS is
                 # applied per accepted connection in ``_adopt_connection``.
                 self._loop = loop
-                self._start_acceptor_thread()
+                self._start_acceptor_thread(sockets)
                 return None
             # Shared with the master and sibling workers. ``create_server``
             # takes ownership of the object but not of the bind.
-            return await loop.create_server(
-                self._factory, sock=self.listener, backlog=cfg.backlog, **tls
-            )
+            servers = []
+            try:
+                for sock in sockets:
+                    servers.append(await loop.create_server(
+                        self._factory, sock=sock, backlog=cfg.backlog, **tls
+                    ))
+            except BaseException:
+                for server in servers:
+                    server.close()
+                raise
+            self._extra_servers = servers[1:]
+            return servers[0]
         if cfg.uds and cfg.fd is None:
             if tls:
                 # A unix socket is already a local channel; encrypting it buys
@@ -243,7 +254,7 @@ class Server:
         bind = (
             {"sock": socket.socket(fileno=cfg.fd)}
             if cfg.fd is not None
-            else {"host": cfg.host, "port": cfg.port, "reuse_address": True}
+            else {"host": cfg.host, "port": cfg.port, "reuse_address": os.name != "nt"}
         )
         batch_accept = sys.platform == "win32" and isinstance(
             loop, asyncio.ProactorEventLoop
@@ -308,7 +319,7 @@ class Server:
         await self.shutdown()
 
     # ---- acceptor thread (shared listener on Windows) -------------------
-    def _start_acceptor_thread(self) -> None:
+    def _start_acceptor_thread(self, sockets: tuple[socket.socket, ...]) -> None:
         """Accept on a thread that is allowed to block.
 
         The loop must never be the one waiting inside ``accept()``: a shared
@@ -317,12 +328,11 @@ class Server:
         request with it. Blocking here costs one idle thread and nothing else,
         and a connection that another worker won costs a wakeup and a retry.
         """
-        listener = self.listener
-        assert listener is not None
         loop = self._loop
         assert loop is not None
         stop = self._acceptor_stop
-        listener.setblocking(False)
+        for listener in sockets:
+            listener.setblocking(False)
 
         def adopt_batch(batch: list[socket.socket]) -> None:
             for conn in batch:
@@ -339,18 +349,16 @@ class Server:
                     continue
                 batch = []
                 try:
-                    # Wait on just the listener. Polling with a fixed sleep
-                    # loses the first few milliseconds of a connection burst.
-                    if not select.select([listener], [], [], 0.05)[0]:
-                        continue
-                    for _ in range(_ACCEPT_BATCH):
-                        if stop.is_set():
-                            break
-                        conn, _addr = listener.accept()
-                        batch.append(conn)
-                except BlockingIOError:
-                    # Queue drained, possibly by another worker.
-                    pass
+                    readable, _, _ = select.select(sockets, [], [], 0.05)
+                    for listener in readable:
+                        for _ in range(_ACCEPT_BATCH):
+                            if stop.is_set():
+                                break
+                            try:
+                                conn, _addr = listener.accept()
+                            except BlockingIOError:
+                                break  # drained, possibly by another worker
+                            batch.append(conn)
                 except OSError as exc:
                     if not stop.is_set():
                         log.warning("accept failed: %s", exc)
@@ -498,6 +506,9 @@ class Server:
             # connection, which is exactly what the drain loop below does with
             # a proper timeout - so calling it here would double the budget.
             self._server.close()
+            for server in self._extra_servers:
+                server.close()
+            self._extra_servers.clear()
             await asyncio.sleep(0)
         self._stop_acceptor()
 

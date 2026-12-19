@@ -19,6 +19,8 @@ import unittest
 from unittest import mock
 
 from keel.config.snapshot import Config
+from keel.errors import BindError
+from keel.net.listener import create_listener, create_listeners
 from keel.runtime import server as server_mod
 from keel.runtime.server import Server
 from tests.support import CERT, KEY
@@ -48,6 +50,42 @@ def _listener(*, blocking: bool) -> tuple[socket.socket, int]:
 
 
 class ThreadedAcceptTests(unittest.IsolatedAsyncioTestCase):
+    async def test_localhost_serves_resolved_loopbacks_on_one_port(self):
+        cfg = Config(host="localhost", port=0, lifespan=False, metrics_bind="", access_log=False)
+        sockets = create_listeners(cfg)
+        for sock in sockets:
+            self.addCleanup(sock.close)
+        port = sockets[0].getsockname()[1]
+        server = Server(cfg, hello_app, listener=sockets)
+        await server.start()
+        self.addAsyncCleanup(server.shutdown, 2)
+        addresses = {info[4][0] for info in socket.getaddrinfo(
+            "localhost", port, type=socket.SOCK_STREAM
+        )}
+        for host in addresses:
+            with self.subTest(host=host):
+                reader, writer = await asyncio.open_connection(host, port)
+                try:
+                    writer.write(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    self.assertTrue((await asyncio.wait_for(reader.read(), 3)).endswith(b"ok"))
+                finally:
+                    writer.close()
+
+    async def test_listener_rejects_duplicate_bind(self):
+        cfg = Config(host="127.0.0.1", port=0, lifespan=False, metrics_bind="", access_log=False)
+        with create_listener(cfg) as listener:
+            busy = cfg.merge(port=listener.getsockname()[1])
+            with self.assertRaises(BindError):
+                with create_listener(busy):
+                    pass
+        server = Server(cfg, hello_app)
+        await server.start()
+        self.addAsyncCleanup(server.shutdown, 2)
+        busy = cfg.merge(port=server._server.sockets[0].getsockname()[1])
+        with self.assertRaises(BindError):
+            await Server(busy, hello_app).start()
+
     @unittest.skipUnless(sys.platform == "win32", "Windows standalone IOCP")
     async def test_shutdown_cancels_incomplete_tls_adoption(self):
         server = Server(
