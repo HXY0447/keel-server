@@ -55,6 +55,12 @@ class InitTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), original)
         self.assertFalse(Path("keel.toml").exists())
 
+    def test_missing_template_identifies_package_error(self):
+        with mock.patch("keel.cli.files", side_effect=FileNotFoundError("missing")):
+            self.assertEqual(main(["init"]), ExitCode.CONFIG)
+        self.assertIn("packaged example.toml", self.stderr.getvalue())
+        self.assertFalse(Path("keel.toml").exists())
+
     def test_missing_parent_reports_a_config_error(self):
         self.assertEqual(main(["init", "missing/local.toml"]), ExitCode.CONFIG)
         self.assertIn("local.toml", self.stderr.getvalue())

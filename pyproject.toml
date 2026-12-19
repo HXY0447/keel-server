@@ -40,6 +40,9 @@ keel = "keel.cli:main"
 [tool.setuptools.packages.find]
 include = ["keel*"]
 
+[tool.setuptools.package-data]
+"keel.config" = ["example.toml"]
+
 [tool.setuptools.dynamic]
 version = { attr = "keel._version.VERSION" }
 

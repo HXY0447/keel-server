@@ -216,6 +216,10 @@ def build_parser() -> argparse.ArgumentParser:
 def _init_config(path: Path, *, force: bool) -> int:
     try:
         template = files("keel.config").joinpath("example.toml").read_bytes()
+    except OSError as exc:
+        print(f"keel: error: cannot read packaged example.toml: {exc}", file=sys.stderr)
+        return int(ExitCode.CONFIG)
+    try:
         with path.open("wb" if force else "xb") as output:
             output.write(template)
     except FileExistsError:
