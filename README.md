@@ -31,7 +31,7 @@ keel run --config examples/https.toml             # Enable TLS (see examples/htt
 
 ```bash
 uv pip install -e .            # install keel-server
-uv pip install -e ".[fast]"    # with httptools and uvloop (Faster than h11 and asyncio)
+uv pip install -e ".[fast]"    # with httptools and uvloop (faster than h11 and asyncio)
 uv pip install -e ".[dev]"     # with pytest, pytest-asyncio, httptools, uvloop
 ```
 
@@ -101,7 +101,7 @@ Use `keel init <filename>` to generate an example configuration file, in case yo
 |---|---|
 | How it supports both WSGI/ASGI? | All Workers use a native coroutine event loop, and when calling WSGI applications, execution is offloaded to a thread pool to avoid blocking the event loop. |
 | Worker EventLoop | Use asyncio by default and switch to uvloop on Linux if installed. Can be explicitly specified via --loop. |
-| HTTP Parser | Select `h11`, `httptools` or `cpp` with `--parser`. The default `auto` uses httptools when installed and h11 otherwise. |
+| HTTP Parser | Select `h11`, `httptools` or `cpp`(my own C++ HTTP/1.1 parser) with `--parser`. The default `auto` uses httptools when installed and h11 otherwise. |
 | Reloading | Three triggers that cause the server reload: SIGHUP signal, config file change, code change under `reload_dirs`. TLS certificate and key files will be reloaded, too. |
 | Supervision | The Master periodically checks and restarts stuck Workers, waits for Workers to finish processing all connections during graceful shutdown, and supports rolling replacement. Different configuration changes use different update strategies, like HOT-M, HOT-W, Replacement. | 
 | Limitations | You can explicitly set the following limitations: `max_connections`, `max_inflight`, `wsgi_queue_limit`, `header_timeout`, `body_timeout`, `send_timeout`, `request_timeout`, `max_request_line`, `max_header_size`, `max_header_count`, etc.
