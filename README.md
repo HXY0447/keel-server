@@ -40,8 +40,9 @@ Requires Python 3.11+. See more details in pyproject.toml.
 ### Optional C++ HTTP/1.1 parser
 
 Installing from source builds the extension when CPython headers and a C++20
-compiler are available. On Windows use the MSVC C++ build tools. If compilation
-is unavailable, Keel still runs with h11 or httptools.
+compiler are available. On Windows use the MSVC C++ build tools. The default `auto`
+still prefers httptools and falls back to h11, so you must specify `parser = "cpp"` in config file or
+`--parser cpp` if you want to try it.
 
 ```bash
 uv pip install --reinstall -e .
@@ -49,13 +50,7 @@ python -c "from keel.protocol.cpp import Parser; print(Parser)"
 keel run examples.hello_asgi:app --parser cpp
 ```
 
-You can also set `parser = "cpp"` in the configuration file. This backend
-accepts HTTP/1.1 only. The default `auto` still prefers httptools and falls
-back to h11. An explicit `cpp` selection fails at startup if the extension
-cannot be loaded.
-
-For direct parsing, feed one event at a time. Pass the unconsumed suffix
-back even when it is empty, since the next event may be `COMPLETE`.
+It is a parser with an explicit state machine. feed() advances the state only once at a time and returns the number of bytes consumed, trying to solve the problem that httptools has no backpressure.
 
 ```python
 from keel.protocol.cpp import Parser, State, error_message
@@ -77,11 +72,6 @@ while True:
         break
 ```
 
-On `NEED_MORE`, supply more input or call `finish()` at EOF. On `COMPLETE`,
-call `reset()` before feeding any leftover bytes as the next message.
-`Parser(Mode.RESPONSE)` parses responses. The body view is read-only and
-shares the input buffer. Copy it before reusing mutable input.
-
 ## Config
 
 CLI flags, environment variables and a TOML file all feed the same immutable snapshot, in this order of precedence:
@@ -101,7 +91,7 @@ Use `keel init <filename>` to generate an example configuration file, in case yo
 |---|---|
 | How it supports both WSGI/ASGI? | All Workers use a native coroutine event loop, and when calling WSGI applications, execution is offloaded to a thread pool to avoid blocking the event loop. |
 | Worker EventLoop | Use asyncio by default and switch to uvloop on Linux if installed. Can be explicitly specified via --loop. |
-| HTTP Parser | Select `h11`, `httptools` or `cpp`(my own C++ HTTP/1.1 parser) with `--parser`. The default `auto` uses httptools when installed and h11 otherwise. |
+| HTTP Parser | Select `h11`, `httptools` or `cpp` with `--parser`. The default `auto` uses httptools when installed and h11 otherwise. |
 | Reloading | Three triggers that cause the server reload: SIGHUP signal, config file change, code change under `reload_dirs`. TLS certificate and key files will be reloaded, too. |
 | Supervision | The Master periodically checks and restarts stuck Workers, waits for Workers to finish processing all connections during graceful shutdown, and supports rolling replacement. Different configuration changes use different update strategies, like HOT-M, HOT-W, Replacement. | 
 | Limitations | You can explicitly set the following limitations: `max_connections`, `max_inflight`, `wsgi_queue_limit`, `header_timeout`, `body_timeout`, `send_timeout`, `request_timeout`, `max_request_line`, `max_header_size`, `max_header_count`, etc.
