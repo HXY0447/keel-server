@@ -56,8 +56,7 @@ from keel.protocol.events import (
     ParseError,
     RequestStart,
 )
-from keel.protocol.framer import ResponseFramer
-from keel.protocol.parser import HTTPParser
+from keel.protocol.parser import FramedParser
 
 #: Tell llhttp to stop after a protocol switch (101/Upgrade); keel does not
 #: implement any protocol above HTTP/1.1, so the app answers and the connection
@@ -85,7 +84,7 @@ class _Message:
     expect_continue: bool = False
 
 
-class HttptoolsParser(HTTPParser):
+class HttptoolsParser(FramedParser):
     def __init__(
         self,
         *,
@@ -95,9 +94,9 @@ class HttptoolsParser(HTTPParser):
         max_body_size: int | None = None,
         **_: Any,  # accepts and ignores h11-specific knobs
     ) -> None:
+        super().__init__()
         self._events: deque[Any] = deque()
         self._message = _Message()
-        self._framer = ResponseFramer()
         self._parser = HttpRequestParser(self)
         self._max_request_line = max_request_line
         self._max_header_count = max_header_count
@@ -114,8 +113,6 @@ class HttptoolsParser(HTTPParser):
         #: failure truncates back to here instead of clearing the queue, which
         #: may still hold events of an earlier pipelined request.
         self._message_start = 0
-        #: (keep_alive, head_request, http_version) for the response being written.
-        self._context: tuple[bool, bool, str] = (True, False, "1.1")
 
     # ---- inbound -------------------------------------------------------
     def feed_data(self, data: bytes) -> None:
@@ -248,35 +245,6 @@ class HttptoolsParser(HTTPParser):
         # The next message may already be queued (pipelining), so only the
         # bookkeeping is reset here; ``on_message_begin`` does the rest.
         self._message = _Message(started=False, keep_alive=keep_alive)
-
-    # ---- outbound ------------------------------------------------------
-    def set_response_context(
-        self, *, keep_alive: bool, head_request: bool, http_version: str
-    ) -> None:
-        """Told by the writer: the framing depends on the *request*, not the
-        parser's idea of "current message" (which may already be the next one
-        on a pipelined connection)."""
-        self._context = (keep_alive, head_request, http_version)
-
-    def encode_response(self, status: int, headers: HeaderList) -> bytes:
-        keep_alive, head_request, http_version = self._context
-        self._framer.reset()
-        return self._framer.encode_response(
-            status,
-            headers,
-            keep_alive=keep_alive,
-            head_request=head_request,
-            http_version=http_version,
-        )
-
-    def encode_body(self, data: bytes) -> bytes:
-        return self._framer.encode_body(data)
-
-    def encode_end(self) -> bytes:
-        return self._framer.encode_end()
-
-    def encode_informational(self, status: int, headers: HeaderList) -> bytes:
-        return self._framer.encode_informational(status, headers)
 
     # ---- protocol switch -----------------------------------------------
     def switch_protocol(self) -> None:

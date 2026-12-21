@@ -85,6 +85,17 @@ class MemoryTransport(asyncio.Transport):
         return data
 
 
+def available_parsers() -> list[str]:
+    from keel.protocol.parser import cpp_available, httptools_available
+
+    backends = ["h11"]
+    if httptools_available():
+        backends.append("httptools")
+    if cpp_available():
+        backends.append("cpp")
+    return backends
+
+
 def make_server(app, **config_kwargs) -> Server:
     config_kwargs.setdefault("lifespan", False)
     # Tests must not fight over a fixed port; the endpoint has its own tests.

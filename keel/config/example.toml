@@ -29,7 +29,7 @@ lifespan_timeout = 5.0            # Time budget for each lifespan phase
 
 # --- HTTP and event loop ----------------------------------------------------
 loop = "auto"                     # auto | asyncio | uvloop. Auto prefers uvloop when available.
-parser = "auto"                   # auto | h11 | httptools. Auto prefers httptools when installed.
+parser = "auto"                   # auto | h11 | httptools | cpp (HTTP/1.1 only). Auto prefers httptools.
 http1 = true                      # Required. HTTP/1.1 is the only supported HTTP version.
 server_header = "keel-server"     # Default "keel/<version>". Set to "" to omit Keel's header.
 

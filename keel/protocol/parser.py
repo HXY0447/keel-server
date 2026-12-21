@@ -4,13 +4,15 @@ The interface covers *both* directions because frame encoding is inseparable
 from framing state: whoever decides "this body is chunked" must also emit the
 terminating chunk.
 
-Two implementations:
+Implementations
 
 * :mod:`keel.protocol.h11_impl` - the reference. h11 owns both the parse and the
   response state machine, and always available.
 * :mod:`keel.protocol.httptools_impl` - the fast path. llhttp parses, and
   :mod:`keel.protocol.framer` reproduces h11's framing decisions byte for byte
   (there is a differential test that keeps them honest).
+* :mod:`keel.protocol.cpp_impl` - the optional C++ HTTP/1.1 parser, selected
+  explicitly because it rejects HTTP/1.0.
 
 ``auto`` prefers httptools when it is installed; the difference is isolated to
 this factory, so nothing else in the server knows which one is running.
@@ -22,7 +24,8 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from keel._typing import HeaderList
-from keel.errors import ConfigError
+from keel.errors import ConfigError, ConfigValidationError
+from keel.protocol.framer import ResponseFramer
 
 
 class HTTPParser(ABC):
@@ -85,6 +88,52 @@ class HTTPParser(ABC):
         return b""
 
 
+class FramedParser(HTTPParser):
+    """Response encoding shared by request-only backends."""
+
+    def __init__(self) -> None:
+        self._framer = ResponseFramer()
+        self._context = (True, False, "1.1")
+
+    # ---- outbound ------------------------------------------------------
+    def set_response_context(
+        self, *, keep_alive: bool, head_request: bool, http_version: str
+    ) -> None:
+        """Told by the writer: the framing depends on the *request*, not the
+        parser's idea of "current message" (which may already be the next one
+        on a pipelined connection)."""
+        self._context = (keep_alive, head_request, http_version)
+
+    def encode_response(self, status: int, headers: HeaderList) -> bytes:
+        keep_alive, head_request, http_version = self._context
+        self._framer.reset()
+        return self._framer.encode_response(
+            status,
+            headers,
+            keep_alive=keep_alive,
+            head_request=head_request,
+            http_version=http_version,
+        )
+
+    def encode_body(self, data: bytes) -> bytes:
+        return self._framer.encode_body(data)
+
+    def encode_end(self) -> bytes:
+        return self._framer.encode_end()
+
+    def encode_informational(self, status: int, headers: HeaderList) -> bytes:
+        return self._framer.encode_informational(status, headers)
+
+
+def cpp_available() -> bool:
+    """Can this interpreter load the optional C++ extension?"""
+    try:
+        from keel.protocol.cpp import Parser  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def httptools_available() -> bool:
     """Is the optional C parser importable?"""
     try:
@@ -102,6 +151,23 @@ def create_parser(config) -> HTTPParser:
     always available and its errors are precise), the C one is the fast path.
     """
     choice = config.parser
+    if choice == "cpp":
+        try:
+            from keel.protocol.cpp_impl import CppParser
+        except ImportError as exc:
+            raise ConfigValidationError(
+                "parser='cpp' requires the native extension. Reinstall keel-server "
+                "with a C++20 compiler and CPython headers or use --parser auto"
+            ) from exc
+        try:
+            return CppParser(
+                max_request_line=config.max_request_line,
+                max_header_count=config.max_header_count,
+                max_header_size=config.max_header_size,
+                max_body_size=config.max_body_size,
+            )
+        except OverflowError as exc:
+            raise ConfigValidationError(f"invalid C++ parser limits: {exc}") from exc
     if choice == "httptools":
         if not httptools_available():  # pragma: no cover - guarded by validate()
             raise ConfigError(

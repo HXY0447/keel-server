@@ -42,6 +42,7 @@ from keel.protocol.websocket import (
 )
 from keel.runtime.server import Server
 from tests import wsclient
+from tests.support import available_parsers
 from tests.wsclient import WSClient
 
 try:  # optional: the framework acceptance test skips when FastAPI is absent
@@ -482,11 +483,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await server.shutdown(timeout=5)
 
     async def test_frames_pipelined_with_the_handshake_are_not_lost(self):
-        from importlib.util import find_spec
-
-        for parser in ("h11", "httptools"):
-            if parser == "httptools" and find_spec(parser) is None:
-                continue
+        for parser in available_parsers():
             with self.subTest(parser=parser):
                 await self._check_early_frame(parser)
 

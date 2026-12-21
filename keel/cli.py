@@ -40,9 +40,9 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--interface", choices=("auto", "asgi", "wsgi"), default=None)
     run_p.add_argument(
         "--parser",
-        choices=("auto", "h11", "httptools"),
+        choices=("auto", "h11", "httptools", "cpp"),
         default=None,
-        help="HTTP parser backend (auto: httptools when installed, else h11)",
+        help="HTTP parser backend (auto prefers httptools, then h11. cpp requires HTTP/1.1)",
     )
     run_p.add_argument(
         "--loop",

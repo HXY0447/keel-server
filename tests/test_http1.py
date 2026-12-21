@@ -6,7 +6,7 @@ import sys
 import unittest
 from unittest import mock
 
-from tests.support import open_connection, pump
+from tests.support import available_parsers, open_connection, pump
 
 logging.getLogger("keel").setLevel(logging.CRITICAL)
 
@@ -306,11 +306,7 @@ class HTTP1Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen, [("/api", b"q=x", b"example.test")])
 
     async def test_body_errors_have_status_and_close(self):
-        from importlib.util import find_spec
-
-        for parser in ("h11", "httptools"):
-            if parser == "httptools" and find_spec(parser) is None:
-                continue
+        for parser in available_parsers():
             for body, status in (
                 (b"Content-Length: 5\r\nExpect: 100-continue\r\n\r\n", 413),
                 (b"Transfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n", 413),

@@ -209,7 +209,7 @@ PyType_Slot slots[] = {
 };
 
 PyType_Spec spec = {
-    "httplab.http11.Parser", sizeof(Parser), 0,
+    "keel.protocol.cpp.Parser", sizeof(Parser), 0,
     Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE, slots
 };
 
@@ -222,7 +222,7 @@ int execute(PyObject* self) {
         int(http::Mode::ResponseToConnect), int(http::State::Error),
         int(http::Framing::Tunnel), int(http::Error::TooManyTrailers)
     };
-    if (!m->load("httplab.http11._types", names, last, Limits)) return -1;
+    if (!m->load("keel.protocol.cpp._types", names, last, Limits)) return -1;
     static py::Http11Api api{checked_parser};
     Ref capsule(PyCapsule_New(&api, py::http11_api_name, nullptr));
     if (!capsule || PyModule_AddObjectRef(self, "_C_API", capsule.get()) < 0) return -1;
@@ -245,7 +245,7 @@ PyModuleDef_Slot module_slots[] = {
 };
 
 PyModuleDef definition = {
-    PyModuleDef_HEAD_INIT, "httplab.http11._native", nullptr, sizeof(Module),
+    PyModuleDef_HEAD_INIT, "keel.protocol.cpp._native", nullptr, sizeof(Module),
     functions, module_slots, Module::traverse, Module::clear, Module::free
 };
 } // namespace

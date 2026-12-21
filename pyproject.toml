@@ -42,6 +42,10 @@ include = ["keel*"]
 
 [tool.setuptools.package-data]
 "keel.config" = ["example.toml"]
+"keel.protocol.cpp" = ["*.pyi"]
+
+[tool.setuptools.exclude-package-data]
+"keel.protocol.cpp" = ["*.hpp", "*.cpp"]
 
 [tool.setuptools.dynamic]
 version = { attr = "keel._version.VERSION" }

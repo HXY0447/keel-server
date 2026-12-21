@@ -359,7 +359,7 @@ class Config:
             raise ConfigValidationError("wsgi_queue_limit must be >= 0")
         if self.max_header_count < 1:
             raise ConfigValidationError("max_header_count must be >= 1")
-        if self.parser not in ("auto", "h11", "httptools"):
+        if self.parser not in ("auto", "h11", "httptools", "cpp"):
             raise ConfigValidationError(f"unknown parser: {self.parser}")
         if self.interface not in ("auto", "asgi", "wsgi"):
             raise ConfigValidationError(f"unknown interface: {self.interface}")
@@ -422,6 +422,11 @@ class Config:
             raise ConfigValidationError("master_tick must be within [0.01, 5.0]")
         self._validate_tls()
 
+        if self.parser == "cpp":
+            # Check both extension availability and native integer bounds at startup.
+            from keel.protocol.parser import create_parser
+
+            create_parser(self)
         if self.parser == "httptools":
             # Fail at config time (exit 2) rather than per connection: the parser
             # is built in connection_made, where an ImportError would turn into

@@ -1,6 +1,6 @@
 """Keel — a pure-Python HTTP server for WSGI and ASGI.
 
-HTTP/1.1 (h11 or httptools), ASGI, WSGI, ``run()`` API, master/worker
+HTTP/1.1 (h11, httptools or cpp), ASGI, WSGI, ``run()`` API, master/worker
 supervision (always, for the CLI), native metrics and hot config reload.
 """
 

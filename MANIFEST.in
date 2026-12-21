@@ -1,0 +1,2 @@
+include keel/protocol/cpp/*.hpp
+include keel/protocol/cpp/*.cpp
